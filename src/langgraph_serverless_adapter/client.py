@@ -16,7 +16,7 @@ from .db import Blocked, RuntimeStore, SCHEMA_VERSION
 from .errors import Closed, LimitsConflict, ThreadBusy
 from .maintenance import Maintenance
 from .runs import Runs
-from .storage import backup_sqlite, import_legacy_catalog, native_storage
+from .storage import backup_sqlite, import_legacy_catalog, native_storage, opening
 from .threads import Threads, NAMESPACE, config_for, checkpoint_id_of
 from .types import Limits
 
@@ -104,10 +104,10 @@ class Adapter:
         setup = await asyncio.to_thread(_oslock.lock, root / ".adapter.lock", 120)
         try:
             self._owner_lock = _oslock.lock(root / "owners" / f"{self._owner}.lock", 5)  # a fresh ID: nobody contends
-            self._db = RuntimeStore(root / "runtime.sqlite", self._namespace)
+            self._db = await opening(lambda: RuntimeStore(root / "runtime.sqlite", self._namespace))
             self._stack.callback(self._db.close)
             self._db.migrate(backup=lambda: backup_sqlite(root / "runtime.sqlite", root / "backups", "pre-migration"))
-            self.checkpointer, self.store = await self._stack.enter_async_context(native_storage(root))
+            self.checkpointer, self.store = await opening(lambda: self._stack.enter_async_context(native_storage(root)))
             await import_legacy_catalog(self._db, self.store, root, self._namespace)
             await self._recover()
             self._adopt_limits(limits)
@@ -150,10 +150,13 @@ class Adapter:
                 with suppress(Exception):
                     saved = await self.checkpointer.aget_tuple(config_for(thread_id))
                     self._db.conn.execute("UPDATE runs SET end_checkpoint_id=? WHERE id=? AND state='lost'", (checkpoint_id_of(saved), run_id))
-            with suppress(OSError):
-                path.unlink(missing_ok=True)  # safe: the ID is never reused and the lock is ours now
         finally:
             _oslock.unlock(proof)
+        # After the lock is let go: Windows cannot delete a file that is still open. Safe either way: the ID is
+        # never reused, so whoever takes this lock next can only conclude the same thing. If the removal fails
+        # (another client is probing the file right now), the next open of the data root removes it.
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
 
     async def _reconcile_holder(self, thread_id) -> bool:
         owner = self._db.claim_owner(thread_id)

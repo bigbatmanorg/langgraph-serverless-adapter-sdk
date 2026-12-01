@@ -6,8 +6,8 @@ import json
 import operator
 import os
 from pathlib import Path
-import resource
 import statistics
+import sys
 import time
 from typing import Annotated, TypedDict
 import pytest
@@ -34,8 +34,29 @@ def chatty(c):
     return builder.compile(checkpointer=c.checkpointer, store=c.store)
 
 
+def peak_rss_mib() -> float:
+    """Peak resident memory of this process: ru_maxrss on POSIX, PeakWorkingSetSize on Windows."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        class Counters(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD), ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t), ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+        counters = Counters(); counters.cb = ctypes.sizeof(Counters)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True); psapi = ctypes.WinDLL("psapi", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+        assert psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+        return counters.PeakWorkingSetSize / (1024 * 1024)
+    import resource
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return peak / (1024 * 1024) if sys.platform == "darwin" else peak / 1024  # bytes on macOS, KiB on Linux
+
+
 async def test_bounded_load(tmp_path):
-    rss = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024  # MiB on Linux
+    rss = peak_rss_mib
     measured = {"threads": THREADS, "turns_per_thread": TURNS, "parts_per_run": PARTS, "rss_before_mib": round(rss(), 1)}
     began = time.monotonic()
     async with Adapter.open(tmp_path, limits=Limits(max_concurrent=8, max_queued=THREADS * TURNS), poll_interval=0.02,

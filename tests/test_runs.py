@@ -354,6 +354,75 @@ async def test_caller_managed_process_cleanup(tmp_path):
             p.wait(timeout=10)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows process trees")
+async def test_caller_managed_process_tree_cleanup_windows(tmp_path):
+    """R05 on Windows, where there are no process groups or SIGTERM: the caller's hooks end a real process
+    tree (child and grandchild) with `taskkill /T`, and an unrelated process survives."""
+    def alive(pid):
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True, text=True).stdout
+        return f'"{pid}"' in out
+    def spawn(kind):
+        code = ("import subprocess, sys, time\n"
+                "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)']) if sys.argv[1] == 'tree' else None\n"
+                "print(g.pid if g else 0, flush=True)\ntime.sleep(300)\n")
+        # sys._base_executable: the venv's python.exe is a launcher that would itself be the parent of the real one
+        p = subprocess.Popen([sys._base_executable, "-c", code, kind], stdout=subprocess.PIPE, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+        return p, int(p.stdout.readline())
+    unrelated, _ = spawn("plain")
+    owned = []
+    try:
+        async with Adapter.open(tmp_path) as a:
+            g, t = await setup(a); g.block = True
+            async def reap(p):
+                await asyncio.to_thread(p.wait)
+            def processes(scope):
+                p, grandchild = spawn("tree"); owned.append((p, grandchild))
+                scope.on_cancel(subprocess.run, ["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+                scope.callback(reap, p)
+            run = await a.runs.start(t.id, {"x": 1}, setup=processes); await g.started.wait()
+            (child, grandchild), = owned
+            assert alive(child.pid) and alive(grandchild) and alive(unrelated.pid)
+            assert (await a.runs.cancel(run.id)).state == "cancelled"
+            await until(lambda: not alive(grandchild))
+            assert child.poll() is not None and not alive(child.pid), "the registered process tree is gone"
+            assert alive(unrelated.pid) and unrelated.poll() is None, "a process the run does not own is never touched"
+            assert (await a.runs.get(run.id)).cleanup is None
+    finally:
+        for p in (unrelated, *(o[0] for o in owned)):
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
+            p.wait(timeout=10); p.stdout.close()
+
+
+async def test_transient_open_error_is_retried(tmp_path, monkeypatch):
+    # Windows: right after a process is killed, the first open of its SQLite files can fail once with
+    # SQLITE_IOERR_TRUNCATE ("disk I/O error"). Reproduced for real by the kill scenarios of test_recovery.py
+    # and test_restart.py on Windows; driven by injection here so that every platform exercises the retry.
+    import sqlite3
+    from langgraph_serverless_adapter import db, storage
+    real, failures = db.sqlite3.connect, {"left": 2}
+    def flaky(*args, **kwargs):
+        if failures["left"]:
+            failures["left"] -= 1
+            raise sqlite3.OperationalError("disk I/O error")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(db.sqlite3, "connect", flaky)
+    async with Adapter.open(tmp_path) as a:
+        g, t = await setup(a)
+        assert failures["left"] == 0 and await a.runs.invoke(t.id, {"x": 1}) == {"x": 1}
+    # anything else, and an I/O error that does not go away, still surfaces
+    attempts = []
+    def broken():
+        attempts.append(1); raise sqlite3.OperationalError("disk I/O error")
+    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"): await storage.opening(broken, patience=0.2)
+    assert 2 <= len(attempts) <= 10
+    def locked(): raise sqlite3.OperationalError("database is locked")
+    with pytest.raises(sqlite3.OperationalError, match="locked"): await storage.opening(locked)
+    monkeypatch.setattr(db.sqlite3, "connect", lambda *a, **k: (_ for _ in ()).throw(sqlite3.OperationalError("unable to open database file")))
+    with pytest.raises(sqlite3.OperationalError, match="unable to open"):
+        async with Adapter.open(tmp_path / "other"): pass
+    assert list((tmp_path / "other" / "owners").iterdir()) == [], "a failed open leaves no liveness lock behind"
+
+
 async def test_observers_and_client_shutdown(tmp_path):
     # R09/R11: closing the client ends its runs and every observer deterministically; detaching never closes it.
     a_cm = Adapter.open(tmp_path); a = await a_cm.__aenter__()

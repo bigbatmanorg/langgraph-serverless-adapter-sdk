@@ -229,7 +229,7 @@ async def test_live_run_record_events_and_reconnect(tmp_path, live_model):
     @tool
     def stock_level(item: str) -> str:
         """Look up how many units of an item are in stock."""
-        return "731 units"
+        return "731 units, shelf ZEBRAFISH"
     async with Adapter.open(tmp_path) as c:
         c.agents.register("live", graph(c,model=live_model,tools=[stock_level],system_prompt=DIRECT), revision={"model": "gateway-alias", "v": 3})
         t = await c.threads.create("live")
@@ -254,7 +254,10 @@ async def test_live_run_record_events_and_reconnect(tmp_path, live_model):
         requested = [c_["id"] for m in steps if m["type"] == "ai" for c_ in m.get("tool_calls", []) if c_["name"] == "stock_level"]
         answered = [m["tool_call_id"] for m in steps if m["type"] == "tool" and m.get("name") == "stock_level"]
         assert requested and requested == answered, "the real tool call and its result are recorded by identity"
-        assert "731" not in repr(seen), "durable events carry no tool or model content"
+        # Only payloads are searched, for a word that cannot occur in an ID or a timestamp by chance.
+        import json
+        stored = json.dumps([e.payload for e in seen]).lower()
+        assert "zebrafish" not in stored and "units" not in stored and "bolt" not in stored, "durable events carry no tool or model content"
         assert tokens, "live native tokens reached the attached observer"
         assert "731" in text_of((await c.threads.get_state(t.id)).values["messages"][-1])
         reported = [m["usage"] for m in steps if "usage" in m]

@@ -55,7 +55,9 @@ Order, outermost first; nothing is held across graph, model or tool execution or
 
 A probe of a liveness lock is non-blocking and takes no other lock.
 
-Known limits of this scheme: `flock` is advisory and local (not for network filesystems). The lock's file descriptor is not inherited across `exec` (ordinary subprocesses), but a child created by a bare `fork` without `exec` (for example `multiprocessing` with the fork start method) shares it: while such a child lives, its parent still looks alive after dying, and the parent's runs stay `running` until the child exits. Windows uses an untested `msvcrt` branch.
+Known limits of this scheme: `flock` is advisory and local (not for network filesystems). The lock's file descriptor is not inherited across `exec` (ordinary subprocesses), but a child created by a bare `fork` without `exec` (for example `multiprocessing` with the fork start method) shares it: while such a child lives, its parent still looks alive after dying, and the parent's runs stay `running` until the child exits.
+
+On Windows the same scheme uses a one-byte `msvcrt.locking` range instead of `flock`, with three differences the code accounts for: a file cannot be deleted while any handle to it is open, so a reconciler releases its proof lock before removing a dead owner's file (and a removal that fails is repeated at the next open); for a few milliseconds after a process is killed its WAL index is still mapped, so the first open of the SQLite files can fail once with `SQLITE_IOERR_TRUNCATE` and `Adapter.open` retries a "disk I/O error" for up to five seconds before reporting it; and the `0700` mode of a new data directory has no effect there, so its privacy is whatever the parent folder's ACL gives.
 
 ## Runs
 

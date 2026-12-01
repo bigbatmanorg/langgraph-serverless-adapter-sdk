@@ -12,12 +12,12 @@ A small async, in-process runtime for **native LangGraph graphs** (Deep Agents i
 
 It does not own agent behaviour. You build the graph with the upstream APIs; state, messages, reducers, checkpoints, interrupts, middleware, tools and stream parts stay native and unchanged. There is no HTTP server, daemon, broker, custom checkpoint format or agent definition format.
 
-**Status: 0.3.0.** `docs/verification.md` says what was actually run. Upgrading from 0.2: `docs/upgrading.md`.
+**Status: 0.3.1.** `docs/verification.md` says what was actually run. Upgrading from 0.2: `docs/upgrading.md`.
 
 ## Install
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.0"
+uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.1"
 ```
 
 The import name is `langgraph_serverless_adapter`. Runtime dependencies are `langgraph` and `langgraph-checkpoint-sqlite` only. Deep Agents and a model integration are yours to choose; the extras `deepagents` and `openai` add the versions the suites ran with.
@@ -59,7 +59,7 @@ Runnable examples, in `examples/`:
 | `fork.py` | independent fork from an earlier completed checkpoint, lineage | nothing |
 | `detached_observer.py` | a run without a consumer, a slow live observer, reconnect by cursor | nothing |
 | `run_queue.py` | global and group limits, enqueue, FIFO per thread, cancel | nothing |
-| `resources.py` | run-scoped cleanup of a caller-managed subprocess | nothing (POSIX) |
+| `resources.py` | run-scoped cleanup of a caller-managed subprocess | nothing |
 | `deep_agent.py` | Deep Agents on a real LiteLLM gateway, streamed, via a factory | extras, gateway |
 | `approvals.py` | native approve / reject / edit with stale-decision protection | extras, gateway |
 
@@ -84,7 +84,7 @@ Runnable examples, in `examples/`:
 - Individual checkpoints cannot be pruned (see `docs/architecture.md`); space is reclaimed per thread.
 - No security sandbox. Graphs, tools and middleware are trusted Python. Use a private data directory on a local filesystem; locks are not a security boundary and are unreliable on network filesystems.
 - Processes on different SDK versions must not share a data root.
-- Only Linux and Python 3.13 were executed. Other declared Python versions, macOS and Windows are unverified.
+- Executed on Linux (Debian, x86_64) and Windows (Server 2022, x86_64), both with Python 3.13. On Windows the deterministic gate ran; the live-gateway suite ran on Linux only. Other declared Python versions, macOS and ARM are unverified.
 
 Read `docs/public-api.md` for the contract, `docs/architecture.md` for how it works, `docs/integration.md` for embedding it in an application such as a local worker, and `docs/requirements.md` for the acceptance matrix. `docs/implementation.md` records the decisions and what was found along the way; `CHANGELOG.md` lists the changes.
 

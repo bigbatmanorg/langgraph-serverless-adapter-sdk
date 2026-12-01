@@ -31,6 +31,10 @@ SUITES = {
     "stress": (["tests/test_stress.py"], 900, 600),
     "litellm_live": (["tests/test_live.py"], 3000, 600),
 }
+# The two tests that drive real OS process trees exist once per process model. The one for the other system
+# is reported, by name, as not applicable here; any other skip still fails the gate.
+PLATFORM_TESTS = {"test_caller_managed_process_cleanup": "posix", "test_caller_managed_process_tree_cleanup_windows": "nt"}
+ELSEWHERE = {name for name, system in PLATFORM_TESTS.items() if system != os.name}
 PLAIN_EXAMPLES = ["plain_graph.py", "fork.py", "detached_observer.py", "run_queue.py", "resources.py"]
 LIVE_ENV = ("LSA_LITELLM_BASE_URL", "LSA_LITELLM_MODEL", "LSA_LITELLM_API_KEY")
 PACKAGES = ["langgraph", "langgraph-checkpoint", "langgraph-checkpoint-sqlite", "aiosqlite", "deepagents", "langchain", "langchain-core", "langchain-openai", "pytest"]
@@ -118,7 +122,10 @@ def main():
             try:
                 cases = list(ET.parse(junit).iter("testcase"))
                 counts = {tag: sum(case.find(tag) is not None for case in cases) for tag in ("failure", "error", "skipped")}
-                record["tests"] = len(cases); record.update(counts)
+                not_applicable = sorted(c.get("name") for c in cases if c.find("skipped") is not None and c.get("name") in ELSEWHERE)
+                if not_applicable:
+                    counts["skipped"] -= len(not_applicable); record["not_applicable_on_this_platform"] = not_applicable
+                record["tests"] = len(cases) - len(not_applicable); record.update(counts)
                 record["slowest"] = sorted(((round(float(c.get("time", 0)), 2), c.get("name")) for c in cases), reverse=True)[:3]
                 if not cases or any(counts.values()): rc = rc or 1
             except (OSError, ET.ParseError):
@@ -141,7 +148,7 @@ def main():
                             f"--timeout={test_timeout}", *files, f"--junitxml={junit}"], timeout=timeout, junit=junit)
 
     assigned = sorted(f for files, _, _ in SUITES.values() for f in files)
-    present = sorted(str(p.relative_to(ROOT)) for p in (ROOT / "tests").glob("test_*.py"))
+    present = sorted(p.relative_to(ROOT).as_posix() for p in (ROOT / "tests").glob("test_*.py"))
     if args.glue_only:
         ok = tests("glue", [sys.executable])
         print(f"Partial result only. Evidence: {out}")
@@ -176,7 +183,7 @@ def main():
     for junit in out.glob("*.xml"):
         for case in ET.parse(junit).iter("testcase"):
             key = (case.get("classname", "").split(".")[-1] + ".py", case.get("name", "").split("[")[0])
-            good = all(case.find(tag) is None for tag in ("failure", "error", "skipped"))
+            good = all(case.find(tag) is None for tag in ("failure", "error", "skipped")) or key[1] in ELSEWHERE
             executed[key] = executed.get(key, True) and good
     wanted = [n for n in named if live or n[0] != "test_live.py"]
     not_proven = [f"{f}::{t}" for f, t in wanted if not executed.get((f, t))]
@@ -267,7 +274,7 @@ def main():
     summary = {k: report.get(k) for k in ("mode", "release_pass", "package_version", "git_commit", "source_sha256", "tree_clean_at_start", "tree_clean_at_end",
                                            "source_unchanged", "started_at", "finished_at", "platform", "machine", "versions", "tests_total",
                                            "missing_or_failed", "artifacts", "stress", "release_blocker")}
-    summary["phases"] = [{k: r[k] for k in ("phase", "pass", "returncode", "tests", "failure", "error", "skipped", "seconds") if k in r} for r in report["phases"]]
+    summary["phases"] = [{k: r[k] for k in ("phase", "pass", "returncode", "tests", "failure", "error", "skipped", "not_applicable_on_this_platform", "seconds") if k in r} for r in report["phases"]]
     text = json.dumps(summary, indent=2) + "\n"
     home = str(Path.home())
     if any(s in text for s in secrets) or home in text:

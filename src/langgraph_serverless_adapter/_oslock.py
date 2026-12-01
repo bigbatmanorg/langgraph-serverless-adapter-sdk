@@ -2,7 +2,8 @@
 
 Lock files have a stable lifecycle: they are never unlinked while a cooperating process could still acquire
 them. Only an owner-liveness file is removed, and only after its lock was acquired, which proves the owner
-(whose ID is never reused) is gone. POSIX `flock` is what the suites exercise; the Windows branch is untested.
+(whose ID is never reused) is gone, and only once the remover no longer has it open (Windows cannot delete an
+open file). `flock` on POSIX, a one-byte `msvcrt.locking` range on Windows; the suites exercise both.
 """
 from __future__ import annotations
 import os
@@ -16,7 +17,7 @@ try:
             return True
         except OSError:
             return False
-except ImportError:  # pragma: no cover - Windows, unverified
+except ImportError:  # Windows
     import msvcrt
     def _try(fd: int) -> bool:
         try:

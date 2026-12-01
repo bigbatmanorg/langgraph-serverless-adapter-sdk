@@ -5,7 +5,7 @@ This is how a product such as Ada (a local coding assistant with its own configu
 ## Pin it
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk[deepagents,openai] @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.0"
+uv add "langgraph-serverless-adapter-sdk[deepagents,openai] @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.1"
 ```
 
 Pin the tag (or its commit). The SDK's own dependency ranges are narrow on purpose; let the application's lock file decide the exact upstream versions inside them.

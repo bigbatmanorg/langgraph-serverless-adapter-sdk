@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 — 2026-12-01
+
+Windows. The deterministic gate now passes on Windows Server 2022 (Python 3.13); three defects found there are fixed.
+
+### Fixed
+- **Opening a data root right after another process was killed could fail on Windows** with `sqlite3.OperationalError: disk I/O error` (`SQLITE_IOERR_TRUNCATE`): the dead process's WAL index is still mapped for a few milliseconds. `Adapter.open` now retries that error for up to five seconds; any other error, and one that persists, is raised as before.
+- **A dead client's liveness file was never removed on Windows**, because the reconciler tried to delete it while still holding it open. The outcome (runs `lost`, queue `held`) was already correct; only the file accumulated. It is now removed after the proof lock is released, on every system.
+- `scripts/verify.py` compared test paths with the platform's separator and failed its own coverage check on Windows.
+
+### Changed
+- `examples/resources.py` ends its child with `taskkill /T` on Windows and a process group signal on POSIX.
+- The gate knows the two process-tree tests by name and reports the one for the other system as not applicable instead of failing on its skip. Every other skip still fails.
+- The stress test measures peak memory portably.
+
+No API or storage change; data roots are compatible with 0.3.0 in both directions.
+
 ## 0.3.0 — 2026-12-01
 
 The runtime foundation release: persistent runs, a queue, durable run events, exact forks, and one authoritative catalogue. See `docs/upgrading.md` for the migration and every changed behaviour.

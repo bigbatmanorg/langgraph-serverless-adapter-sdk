@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, AsyncExitStack
 from datetime import datetime, timezone
+from inspect import isawaitable
 import logging
 from pathlib import Path
 import sqlite3
+import time
 from . import _oslock
 from .db import ORPHANED, RuntimeStore, now
 from .errors import SchemaMismatch
@@ -13,6 +15,25 @@ from .types import Thread
 
 log = logging.getLogger("langgraph_serverless_adapter")
 _LEGACY_FIELDS = ("id", "agent", "title", "metadata", "created_at", "updated_at", "deleting", "status", "error")
+
+
+async def opening(make, *, patience: float = 5.0):
+    """Run `make()` (sync or async), which opens SQLite files, retrying a transient disk I/O error.
+
+    On Windows the WAL index of a process that was just killed stays memory-mapped for a few milliseconds
+    after its locks are gone. The first connection then fails to reset it (SQLITE_IOERR_TRUNCATE, "disk I/O
+    error") although nothing is wrong: exactly the moment an application restarts after a crash. Measured: one
+    failing attempt in the first milliseconds. A real I/O error still surfaces once `patience` seconds are up."""
+    deadline = time.monotonic() + patience
+    while True:
+        try:
+            result = make()
+            return await result if isawaitable(result) else result
+        except sqlite3.OperationalError as e:
+            if "disk i/o error" not in str(e).lower() or time.monotonic() >= deadline:
+                raise
+            log.debug("Transient SQLite I/O error while opening; retrying", exc_info=True)
+            await asyncio.sleep(0.05)
 
 
 @asynccontextmanager
