@@ -4,20 +4,29 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langgraph-serverless-adapter-sdk"
-version = "0.2.0.dev0"
-description = "Embedded, in-process application adapter for native LangGraph graphs: threads, runs and persistence without an Agent Server"
+version = "0.3.0"
+description = "Embedded, in-process runtime for native LangGraph graphs: threads, persistent runs, a queue, durable run events and exact forks, without an Agent Server"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11,<3.15"
+# Narrow on purpose: an exact fork copies native checkpoint rows, which is verified against these lines only.
 dependencies = [
-  "langgraph>=1.2.24,<2",
-  "langgraph-checkpoint-sqlite>=3.1.3,<4",
-  "filelock>=3.16,<5",
+  "langgraph>=1.2.24,<1.3",
+  "langgraph-checkpoint-sqlite>=3.1.3,<3.2",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Framework :: AsyncIO",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.13",
+  "Typing :: Typed",
 ]
 
 [project.urls]
 Repository = "https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk"
+Changelog = "https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 openai = ["langchain-openai>=1.8.5,<2"]
@@ -30,11 +39,11 @@ dev = ["pytest>=8.3,<10", "pytest-asyncio>=0.24,<2", "pytest-timeout>=2.3,<3", "
 [tool.setuptools.packages.find]
 where = ["src"]
 [tool.setuptools.package-data]
-batcode_sdk = ["py.typed"]
+langgraph_serverless_adapter = ["py.typed"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = "-ra --strict-markers"
-markers = ["native: real compiled Deep Agents graph; scripted model permitted", "live: real configured LiteLLM gateway, no fake model", "failure: subprocess or failure-injection scenario", "glue: isolated SDK contract test"]
+markers = ["stress: bounded load with measurements; plain LangGraph", "native: real compiled Deep Agents graph; scripted model permitted", "live: real configured LiteLLM gateway, no fake model", "failure: subprocess or failure-injection scenario", "glue: isolated SDK contract test"]

@@ -1,22 +1,28 @@
 # langgraph-serverless-adapter-sdk
 
-A small async, in-process application adapter for **native LangGraph graphs** (Deep Agents included). It gives an application what it would otherwise need an Agent Server for: a thread catalog, run admission, streaming lifetime, thread status and persistence, in one local data directory.
+A small async, in-process runtime for **native LangGraph graphs** (Deep Agents included). It gives a local application what it would otherwise need an Agent Server for, in one data directory:
 
-"Serverless" means **no Agent Server**: the adapter runs inside your process. Storage is local SQLite plus OS file locks, so it is for desktop apps, CLIs and single-host services, not for cloud functions or network filesystems.
+- a durable **thread** catalogue with archive, lineage and paging,
+- persistent **runs** with explicit states, cancellation, linked interrupt resumes and a bounded **queue**,
+- **live native streaming** that no observer can stall, plus **durable, replayable run events** with a cursor,
+- **exact independent forks** of a thread from any completed checkpoint,
+- recovery that is honest about what a dead process left behind.
 
-It does not own agent behaviour. You build the graph with the upstream APIs; the adapter forwards native stream parts, state snapshots and interrupts unchanged. No HTTP server, scheduler, custom checkpoint format, event bus or agent definition format.
+"Serverless" means **no Agent Server**: the adapter runs inside your process. Storage is local SQLite plus OS file locks, so it is for desktop apps, CLIs, local workers and single-host services, not for cloud functions or network filesystems.
 
-**Status: 0.2.0.dev0.** See `docs/verification.md` for what was actually run.
+It does not own agent behaviour. You build the graph with the upstream APIs; state, messages, reducers, checkpoints, interrupts, middleware, tools and stream parts stay native and unchanged. There is no HTTP server, daemon, broker, custom checkpoint format or agent definition format.
+
+**Status: 0.3.0.** `docs/verification.md` says what was actually run. Upgrading from 0.2: `docs/upgrading.md`.
 
 ## Install
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk"
+uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.0"
 ```
 
-The import name is `langgraph_serverless_adapter`. Runtime dependencies are `langgraph`, `langgraph-checkpoint-sqlite` and `filelock`. Deep Agents and a model integration are yours to choose; the extras `deepagents` and `openai` add them.
+The import name is `langgraph_serverless_adapter`. Runtime dependencies are `langgraph` and `langgraph-checkpoint-sqlite` only. Deep Agents and a model integration are yours to choose; the extras `deepagents` and `openai` add the versions the suites ran with.
 
-## Usage
+## Quick start
 
 ```python
 import asyncio
@@ -32,35 +38,55 @@ async def main():
         client.agents.register("coder", agent)
         thread = await client.threads.create("coder", title="Example")
         async with aclosing(client.runs.stream(thread.id, {"messages": [{"role": "user", "content": "Hello"}]})) as stream:
-            async for part in stream:
+            async for part in stream:                       # native V2 stream parts
                 if part["type"] == "messages":
                     message, metadata = part["data"]
                     print(message.content, end="", flush=True)
-        print((await client.threads.get(thread.id)).status)        # idle, interrupted or error
-        print((await client.threads.get_state(thread.id)).values)
+        run = (await client.runs.list(thread_id=thread.id))[0]
+        print(run.state, (await client.threads.get(thread.id)).status)   # succeeded idle
+        print((await client.threads.get_state(thread.id)).values)        # native StateSnapshot
 
 asyncio.run(main())
 ```
 
-Any compiled LangGraph graph works, as long as it was compiled with `client.checkpointer` and `client.store`. For per-thread construction use `client.agents.register_factory(name, factory)`: the factory receives a `Thread` and returns a graph (sync or async). Registrations are in memory; register the same names after reopening. `examples/chat.py` is a runnable chat on a persisted thread and `examples/coding_agent.py` shows native filesystem tools with approvals.
+Any compiled LangGraph graph works, as long as it was compiled with `client.checkpointer` and `client.store`. For per-thread construction use `client.agents.register_factory(name, factory)`: the factory receives a `Thread` and returns a graph (sync or async). Registrations live in memory; register the same names after reopening.
+
+Runnable examples, in `examples/`:
+
+| File | Shows | Needs |
+|---|---|---|
+| `plain_graph.py` | threads, a run, native state, the run record | nothing but the SDK |
+| `fork.py` | independent fork from an earlier completed checkpoint, lineage | nothing |
+| `detached_observer.py` | a run without a consumer, a slow live observer, reconnect by cursor | nothing |
+| `run_queue.py` | global and group limits, enqueue, FIFO per thread, cancel | nothing |
+| `resources.py` | run-scoped cleanup of a caller-managed subprocess | nothing (POSIX) |
+| `deep_agent.py` | Deep Agents on a real LiteLLM gateway, streamed, via a factory | extras, gateway |
+| `approvals.py` | native approve / reject / edit with stale-decision protection | extras, gateway |
 
 ## What you get
 
-- **Threads**: create, list (most recently active first, native Store filter), update, delete with a retriable tombstone. Title and metadata can change while the thread runs.
-- **Runs**: `invoke`, `stream` (consumer-owned), `start` and `attach` (detached, any number of observers), `resume` for native interrupts, `stop`. One run per thread across every process sharing the directory; a conflict raises `ThreadBusy`. Different threads run concurrently.
-- **Thread status**: `Thread.status` records how the latest run ended (`idle`, `busy`, `interrupted`, `error` with `Thread.error`), survives restarts and is filterable. `runs.busy(id)` answers whether any process holds the thread now.
-- **Reads that do not need the agent**: `threads.get_interrupts` and `threads.get_checkpoint` use the checkpointer alone; `get_state(agent=...)` reads values through any registered graph with a compatible state schema. A thread whose agent was removed or cannot be built stays readable.
-- **Edit, regenerate, branch**: pass the `config` of an earlier `StateSnapshot` to a run (native time travel).
-- **Several processes, one directory**: for example a desktop app and a CLI. A crashed process never leaves a thread locked.
+- **Threads**: create, get, list and keyset-page (most recently active first, filters on agent, status, archive, parent and metadata), update, archive and restore, delete with a retriable tombstone, `fork`, `get_ancestry`. Title and metadata can change while the thread runs.
+- **Runs**: `invoke` (native result), `stream` (native parts, consumer-owned), `start` (detached, returns a `Run`), `attach`, `resume`, and by run ID `get`, `list`, `wait`, `events`, `cancel`, `release`. Every admitted attempt is a persistent record with one of the states `queued`, `held`, `running`, `waiting_interrupt`, `succeeded`, `failed`, `cancelled`, `lost`.
+- **One owner per thread across every process** sharing the directory; different threads run concurrently. Optional shared limits: a global cap, named group caps, and a bounded FIFO queue (`start(..., enqueue=True)`).
+- **Events**: `runs.events(run_id, after_sequence=...)` replays a run's durable events and follows it, from any process. Live token parts are a separate, explicitly lossy channel.
+- **Interrupts**: native `Command(resume=...)`, any native interrupt payload; a decision can name the checkpoint and run it was made for and is refused when stale.
+- **Forks and history**: `threads.fork` copies exactly the native history a completed checkpoint depends on, delta-backed channels included, without executing anything. `history_page` / `iter_history` read history in bounded pages.
+- **Resources**: a run-scoped scope for caller resources and cleanup hooks (`setup=`, `current_run()`).
+- **Inspection and retention**: `client.diagnostics()`, `client.maintenance.inspect() / prune_runs() / prune_events() / backup()`.
+- **Reads that do not need the agent**: `get_interrupts`, `get_pending_interrupts`, `get_checkpoint`, `checkpoints_page` use the checkpointer alone; `get_state(agent=...)` reads through any registered graph with a compatible state schema.
 
-## Deliberate boundaries
+## What it does not do
 
-- Async only, one event loop per client. No run queue, no event replay: runs live in the process that started them and end when its client closes. A late observer gets later tokens plus the complete messages in `updates` parts.
-- No automatic replay of interrupted operations. After a stop, failure or crash the thread accepts the next user message and upstream discards the unfinished steps. Implicit continuation (`None` input, a `Command`, a repeated `run_id`) is refused; `runs.resume` forwards a native `Command(resume=...)` for an actual pending interrupt. Stop is cooperative, not a process-tree kill.
-- The adapter owns the checkpointer and the Store. The application owns the model, tools, workspace, UI projection and credentials. `Thread.error` holds whatever `Adapter.open(error_text=...)` returns for a failed run; redact secrets there.
-- Use a trusted, private data directory on a local filesystem. The locks are not a security boundary.
+- It does not keep running when your process ends. Closing the client cancels its runs; a killed process leaves its runs `lost` and its queue `held`. Detaching a view (closing an `attach` or `events` iterator) never stops a run; closing the client or the process does. A powered-off machine runs nothing.
+- It never replays on its own. After a stop, failure or crash the thread accepts the next message and upstream discards the unfinished steps. Re-execution happens only from a checkpoint you name together with `replay=True`, or by answering a pending interrupt. External side effects are not rolled back and are not exactly-once.
+- Stop and cancel are cooperative Python cancellation, not a process-tree kill. Cleanup hooks cannot run after `SIGKILL`, and blocking code that ignores cancellation keeps running.
+- A fork copies native checkpoints only: not your workspace, files on disk, Git state or anything a tool did outside the graph. Native Store namespaces are shared between threads exactly as the graph addresses them; they are not cloned.
+- Individual checkpoints cannot be pruned (see `docs/architecture.md`); space is reclaimed per thread.
+- No security sandbox. Graphs, tools and middleware are trusted Python. Use a private data directory on a local filesystem; locks are not a security boundary and are unreliable on network filesystems.
+- Processes on different SDK versions must not share a data root.
+- Only Linux and Python 3.13 were executed. Other declared Python versions, macOS and Windows are unverified.
 
-Read `docs/public-api.md` for the full contract, `docs/architecture.md` for the decisions behind it and `docs/requirements.md` for the acceptance matrix.
+Read `docs/public-api.md` for the contract, `docs/architecture.md` for how it works, `docs/integration.md` for embedding it in an application such as a local worker, and `docs/requirements.md` for the acceptance matrix. `docs/implementation.md` records the decisions and what was found along the way; `CHANGELOG.md` lists the changes.
 
 ## Verify
 
@@ -69,6 +95,6 @@ cp .env.example .env    # LSA_LITELLM_BASE_URL, LSA_LITELLM_MODEL, LSA_LITELLM_A
 python scripts/verify.py
 ```
 
-The runner syncs the locked dependencies, runs the isolated, native, subprocess crash/restart and live-model suites, builds the wheel, installs it into a fresh environment and runs a native smoke test there. It fails on a missing dependency, a failing or skipped test, missing live configuration or a failed wheel smoke. Evidence goes to `.evidence/<timestamp>/`. `--no-live` leaves out the live suite; `--glue-only` runs only the isolated contract tests.
+The gate syncs the locked dependencies, runs the isolated, native, process-boundary, stress and live-model suites, builds wheel and sdist, checks their contents, audits the locked dependencies, installs the wheel into a fresh environment without Deep Agents and runs a smoke test and the model-free examples there, installs the extras and runs the gateway examples. It fails on a missing dependency, a failing, skipped or unassigned test, missing live configuration or a timeout. A release pass additionally requires a clean committed tree that is unchanged when the gate ends. Evidence goes to `.evidence/<timestamp>/` and stays local; `verification-summary.json` there is the sanitized record. `--no-live` and `--glue-only` are partial modes and never a release pass.
 
-Only the model is scripted in the native suite; graph, middleware, tools, checkpointer and Store are real. The live suite makes real model calls and needs a model with tool and streaming support.
+Only the model is scripted in the native suites; graph, middleware, tools, checkpointer and Store are real. The live suite makes real model calls and needs a model with tool calling and streaming.

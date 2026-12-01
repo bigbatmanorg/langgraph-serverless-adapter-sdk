@@ -102,9 +102,15 @@ def test_crash_no_replay(tmp_path):
     async def left():
         from langgraph_serverless_adapter.threads import ORPHANED
         async with Adapter.open(tmp_path) as c:
+            # Reconciled durably at open: the stored status, the status filter and the run record agree (R06, R16).
+            assert c._db.one("SELECT status FROM threads WHERE id=?", tid)[0] == "error"
             t = await c.threads.get(tid)
             assert (t.status, t.error) == ("error", ORPHANED) and not await c.runs.busy(tid)
-            assert [x.status for x in await c.threads.list() if x.id == tid] == ["error"]
+            assert [x.id for x in await c.threads.list(status="error")] == [tid]
+            lost = await c.runs.get(t.last_run_id)
+            assert (lost.state, lost.reason, lost.error) == ("lost", "owner_gone", ORPHANED) and lost.end_checkpoint_id
+            assert [r.id for r in await c.runs.list(state="lost")] == [lost.id] and await c.runs.list(state="running") == []
+            assert [e.kind for e in [e async for e in c.runs.events(lost.id)]][-1] == "run.lost"
             assert await c.threads.get_checkpoint(tid) is not None and await c.threads.get_interrupts(tid) == []
     asyncio.run(left())
     # The killed process's lock is gone, and nothing replays the tool whose effect is uncertain.

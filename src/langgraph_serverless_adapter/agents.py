@@ -1,13 +1,17 @@
 """In-memory native graph registry. The caller owns agent configuration."""
+from __future__ import annotations
 from inspect import isawaitable
+import json
 from typing import Any, Callable
 from .errors import AgentNotFound
 from .types import Thread
 
+
 class Agents:
     def __init__(self, client):
         self._client = client
-        self._entries: dict[str, tuple[bool, Any]] = {}
+        self._entries: dict[str, tuple[bool, Any, str, Any]] = {}
+        self._registrations = 0
 
     def _validate(self, graph):
         if not all(callable(getattr(graph, m, None)) for m in ("ainvoke", "astream", "aget_state", "aget_state_history")):
@@ -16,21 +20,27 @@ class Agents:
             raise ValueError("Graph must use this client's native checkpointer and store")
         return graph
 
-    def register(self, name: str, graph: Any) -> None:
-        self._add(name, False, self._validate(graph))
+    def register(self, name: str, graph: Any, *, revision: Any = None) -> None:
+        """`revision` is any JSON value naming the caller's configuration (a version, a model alias, a hash);
+        it is recorded with every run of this registration and never interpreted."""
+        self._add(name, False, self._validate(graph), revision)
 
-    def register_factory(self, name: str, factory: Callable[[Thread], Any]) -> None:
+    def register_factory(self, name: str, factory: Callable[[Thread], Any], *, revision: Any = None) -> None:
         if not callable(factory):
             raise TypeError("factory must be callable")
-        self._add(name, True, factory)
+        self._add(name, True, factory, revision)
 
-    def _add(self, name, is_factory, value):
+    def _add(self, name, is_factory, value, revision):
         self._client._check()
         if not isinstance(name, str) or not name.strip():
             raise ValueError("Agent name must be nonempty")
         if name in self._entries:
             raise ValueError(f"Agent already registered: {name}")
-        self._entries[name] = (is_factory, value)
+        if revision is not None:
+            revision = json.loads(json.dumps(revision, allow_nan=False))
+        self._registrations += 1
+        binding = f"{name}#{self._registrations}:{'factory' if is_factory else 'graph'}"
+        self._entries[name] = (is_factory, value, binding, revision)
 
     def unregister(self, name: str) -> None:
         """Forget a name so it can be registered again. Runs already started keep their graph."""
@@ -49,11 +59,16 @@ class Agents:
         self._client._check()
         return sorted(self._entries)
 
-    async def _resolve(self, thread: Thread, name: str | None = None):
+    async def _bind(self, thread: Thread, name: str | None = None):
+        """The graph for one operation, with the binding and revision in force at this moment."""
         name = thread.agent if name is None else name
-        entry = self.get(name)
-        if self._entries[name][0]:
+        self.get(name)
+        is_factory, entry, binding, revision = self._entries[name]
+        if is_factory:
             entry = entry(thread)
             if isawaitable(entry):
                 entry = await entry
-        return self._validate(entry)
+        return self._validate(entry), binding, revision
+
+    async def _resolve(self, thread: Thread, name: str | None = None):
+        return (await self._bind(thread, name))[0]

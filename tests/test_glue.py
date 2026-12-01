@@ -19,8 +19,12 @@ class Store:
     async def adelete(self, ns, key): self.rows.pop((ns,key), None)
 
 class Saver:
-    def __init__(self): self.deleted = []; self.fail = False; self.saved = None
-    async def aget_tuple(self, config): return self.saved
+    def __init__(self):
+        from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+        self.deleted = []; self.fail = False; self.saved = None; self.serde = JsonPlusSerializer()
+    async def aget_tuple(self, config):
+        named = config["configurable"].get("checkpoint_id")
+        return SimpleNamespace(config=config, pending_writes=[]) if named else self.saved
     async def adelete_thread(self, tid):
         if self.fail: raise OSError("injected deletion failure")
         self.deleted.append(tid)
@@ -67,7 +71,7 @@ async def test_shared_root(tmp_path):
     async with Adapter.open(tmp_path) as a:
         g, t = await setup(a); g.block = True
         async with Adapter.open(tmp_path) as b:
-            other = Graph(b); b.agents.register("test", other); b.store.rows = a.store.rows
+            other = Graph(b); b.agents.register("test", other)
             run = asyncio.create_task(a.runs.invoke(t.id, {"x":1}))
             await asyncio.wait_for(g.started.wait(), 2)
             with pytest.raises(ThreadBusy): await b.runs.invoke(t.id, {})
@@ -176,30 +180,43 @@ async def test_recovery_guard(tmp_path):
         assert not g.started.is_set()
         # New input is a new run: upstream discards the unfinished steps instead of replaying them.
         assert await a.runs.invoke(t.id, {"new":1}) == {"new":1}
-        # Replay only when the caller names the checkpoint.
-        assert await a.runs.invoke(t.id, None, config={"configurable":{"checkpoint_id":"c1"}}) is None
+        # Replay only when the caller names the checkpoint and says it means to re-execute.
+        with pytest.raises(ValueError, match="replay=True"): await a.runs.invoke(t.id, None, config={"configurable":{"checkpoint_id":"c1"}})
+        assert await a.runs.invoke(t.id, None, config={"configurable":{"checkpoint_id":"c1"}}, replay=True) is None
         g.interrupts = ("approval",)
         with pytest.raises(PendingInterrupt): await a.runs.invoke(t.id, {"new":2})
+
+async def _collect(parts):
+    return [p async for p in parts]
 
 async def _state(g, metadata):
     return SimpleNamespace(next=g.next, interrupts=g.interrupts, tasks=(), values={}, metadata=metadata)
 
 @pytest.mark.glue
-async def test_backpressure_close(tmp_path):
-    async with Adapter.open(tmp_path) as a:
-        g,t = await setup(a); count = 0
+async def test_slow_owner_never_stalls_the_run(tmp_path):
+    # R09: the producer drains the native stream whatever its consumer does; the consumer's buffer is bounded
+    # and it is told what it missed.
+    from langgraph_serverless_adapter import LAG
+    async with Adapter.open(tmp_path, observer_buffer=(64, 1 << 20)) as a:
+        g,t = await setup(a); count = 0; gate = asyncio.Event()
         async def many(*args, **kw):
             nonlocal count
             try:
                 for i in range(10000):
                     count += 1
                     yield i
+                await gate.wait()
             finally: g.finished.set()
         g.astream = many
         async with aclosing(a.runs.stream(t.id, {})) as stream:
-            assert await anext(stream) == 0
-            await asyncio.sleep(0.02)
-            assert count <= 66
+            first = await anext(stream)
+            assert count == 10000, "the run was held back by its consumer"
+            assert first == {"type": LAG, "ns": (), "data": {"dropped": 10000 - 64}}
+            assert [await anext(stream) for _ in range(64)] == list(range(10000 - 64, 10000))
+            gate.set()
+            with pytest.raises(StopAsyncIteration): await anext(stream)
+        run = (await a.runs.list(thread_id=t.id))[0]
+        assert run.state == "succeeded" and run.transient_dropped == 10000 - 64
         assert g.finished.is_set() and not a.runs.active()
 
 @pytest.mark.glue
@@ -207,17 +224,17 @@ async def test_close_waits_for_metadata_read(tmp_path):
     async with Adapter.open(tmp_path) as a:
         g,t = await setup(a)
         started = asyncio.Event(); release = asyncio.Event()
-        original = a.store.aget
+        original = a.checkpointer.aget_tuple
         async def slow(*args):
             started.set(); await release.wait(); return await original(*args)
-        a.store.aget = slow
-        read = asyncio.create_task(a.threads.get(t.id))
+        a.checkpointer.aget_tuple = slow
+        read = asyncio.create_task(a.threads.get_checkpoint(t.id))
         await started.wait()
         close = asyncio.create_task(a.close())
         await asyncio.sleep(0)
         assert not close.done()
         release.set()
-        assert (await read).id == t.id
+        assert await read is None
         await asyncio.wait_for(close, 2)
 
 @pytest.mark.glue
@@ -297,16 +314,15 @@ async def test_start_reports_admission_errors_and_slow_observer(tmp_path):
                 produced += 1
                 yield i
         g.astream = many
-        # An observer that stops reading and then leaves must not stall the run.
-        await a.runs.start(t.id, {})
-        lazy = a.runs.attach(t.id); first = asyncio.create_task(anext(lazy)); await asyncio.sleep(0); gate.set()
+        # An observer that stops reading and never closes must not stall the run or a healthy observer.
+        run = await a.runs.start(t.id, {})
+        lazy = a.runs.attach(t.id); first = asyncio.create_task(anext(lazy)); await asyncio.sleep(0)
+        healthy = asyncio.create_task(_collect(a.runs.attach(t.id))); await asyncio.sleep(0); gate.set()
         assert await first == 0
-        await asyncio.sleep(0.02); assert a.runs.active() == [t.id] and produced <= 66, "bounded per observer"
+        assert await asyncio.wait_for(healthy, 5) == list(range(500)) and produced == 500
+        assert (await a.runs.wait(run.id, timeout=5)).state == "succeeded" and not a.runs.active()
+        assert len(lazy.ag_frame.f_locals["observer"].parts) == 499, "the abandoned observer keeps only its bounded buffer"
         await lazy.aclose()
-        for _ in range(200):
-            if not a.runs.active(): break
-            await asyncio.sleep(0.01)
-        assert not a.runs.active()
 
 @pytest.mark.glue
 async def test_list_filter_and_reads_do_not_exclude(tmp_path):
@@ -322,36 +338,25 @@ async def test_list_filter_and_reads_do_not_exclude(tmp_path):
         assert (await a.threads.get(t.id)).updated_at > t.updated_at, "a run is thread activity"
 
 @pytest.mark.glue
-async def test_unknown_thread_fields_survive(tmp_path):
-    # Processes on different SDK versions may share a data root: tolerate and keep fields this version does not know.
-    async with Adapter.open(tmp_path) as a:
-        g,t = await setup(a)
-        key = next(k for k in a.store.rows if k[1] == t.id)
-        a.store.rows[key] = {**a.store.rows[key], "pinned": True}
-        assert [x.id for x in await a.threads.list()] == [t.id] and (await a.threads.get(t.id)).metadata == {"x":1}
-        assert (await a.threads.update(t.id, title="renamed")).title == "renamed"
-        await a.runs.invoke(t.id, {"x":1})
-        assert a.store.rows[key]["pinned"] is True and a.store.rows[key]["title"] == "renamed"
-
-@pytest.mark.glue
-async def test_unknown_threads_leave_no_lock_files(tmp_path):
-    # G09: a lock file exists for a thread that exists; operations on an ID that does not (stale, deleted, mistyped) leave nothing behind.
+async def test_unknown_ids_leave_nothing_behind(tmp_path):
+    # G09 (revised by R06): there are no per-thread lock files any more, so nothing can be left behind or
+    # unlinked under a holder. Operations on an ID that names no thread leave no claim and no file.
     from uuid import uuid4
-    locks = lambda: sorted(p.name for p in (tmp_path / "locks").iterdir())
     async with Adapter.open(tmp_path) as c:
-        g, t = await setup(c); assert locks() == [f"{t.id}.lock"]
-        for stale in (str(uuid4()), str(uuid4()).upper()):
+        g, t = await setup(c)
+        for stale in (str(uuid4()), str(uuid4()).upper(), "../escape", 7, None):
             with pytest.raises(ThreadNotFound): await c.threads.update(stale, title="x")
             with pytest.raises(ThreadNotFound): await c.runs.invoke(stale, {"x": 1})
             with pytest.raises(ThreadNotFound): await c.runs.start(stale, {"x": 1})
             with pytest.raises(ThreadNotFound):
                 async with aclosing(c.runs.stream(stale, {"x": 1})) as events:
                     async for _ in events: pass
-            await c.threads.delete(stale)  # idempotent, and still nothing left
-            assert locks() == [f"{t.id}.lock"] and c.runs.active() == [] and not c._operations and not c._locks
-        # The real thread is untouched by all of that and its file goes with it.
-        assert await c.runs.invoke(t.id, {"y": 2}) == {"y": 2} and locks() == [f"{t.id}.lock"]
-        await c.threads.delete(t.id); await c.threads.delete(t.id); assert locks() == []
+            await c.threads.delete(stale)  # idempotent
+            assert c.runs.active() == [] and c._db.one("SELECT COUNT(*) FROM claims")[0] == 0
+        assert await c.runs.invoke(t.id, {"y": 2}) == {"y": 2}
+        await c.threads.delete(t.id); await c.threads.delete(t.id)
+        assert not (tmp_path / "locks").exists() and [p.name for p in (tmp_path / "owners").iterdir()] == [f"{c._owner}.lock"]
+    assert list((tmp_path / "owners").iterdir()) == [], "a closed client's liveness file is removed by the client itself"
 
 @pytest.mark.glue
 async def test_status_follows_the_run(tmp_path):
@@ -375,6 +380,6 @@ async def test_status_follows_the_run(tmp_path):
         await a.runs.invoke(t.id, {"x":1})
         assert (await a.threads.get(t.id)).status == "interrupted" and [i.id for i in await a.threads.get_interrupts(t.id)] == ["i1"]
         with pytest.raises(ThreadNotFound): await a.runs.busy("not-a-thread")
-        # A row left "busy" by a process that died reads as an error, without being rewritten.
-        key = next(k for k in a.store.rows if k[1] == t.id); a.store.rows[key]["status"] = "busy"
-        assert (await a.threads.get(t.id)).status == "error" and a.store.rows[key]["status"] == "busy"
+        # Every outcome above is also a distinct, persistent run record (R03).
+        states = [r.state for r in reversed(await a.runs.list(thread_id=t.id))]
+        assert states == ["succeeded", "failed", "cancelled", "waiting_interrupt"]

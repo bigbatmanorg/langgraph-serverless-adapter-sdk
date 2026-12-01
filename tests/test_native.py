@@ -113,7 +113,7 @@ async def test_subagent(tmp_path):
         state = await c.threads.get_state(t.id)
         assert text_of(state.values["messages"][-1]) == "parent done"
 
-@pytest.mark.parametrize("kind", ["approve", "reject"])
+@pytest.mark.parametrize("kind", ["approve", "reject", "edit"])
 async def test_approval(tmp_path, kind):
     effects = []
     @tool
@@ -129,14 +129,25 @@ async def test_approval(tmp_path, kind):
         assert pending(state) and not effects
         with pytest.raises(PendingInterrupt): await c.runs.invoke(t.id, prompt("bypass"))
         response = decision(state, kind)
+        waiting = await c.threads.get_pending_interrupts(t.id)
+        first = await c.runs.get(waiting.run_id)
+        assert first.state == "waiting_interrupt" and waiting.checkpoint_id == first.end_checkpoint_id == state.config["configurable"]["checkpoint_id"]
+        if kind == "edit":  # native edit decision: the human changes the arguments
+            response = {i.id: {"decisions": [{"type": "edit", "edited_action": {"name": "record", "args": {"value": "edited"}}}]} for i in pending(state)}
+        from langgraph_serverless_adapter import StaleDecision
+        with pytest.raises(StaleDecision): await c.runs.resume(t.id, response, checkpoint_id="1f000000-0000-6000-8000-000000000000")
+        assert not effects, "a stale decision has no tool side effect"
         if kind == "approve":
             parts = [p async for p in c.runs.stream(t.id, Command(resume=response))]
             assert parts
         else:
-            await c.runs.resume(t.id, response)
-        assert effects == (["test"] if kind == "approve" else [])
+            await c.runs.resume(t.id, response, checkpoint_id=waiting.checkpoint_id, run_id=waiting.run_id)
+        assert effects == {"approve": ["test"], "reject": [], "edit": ["edited"]}[kind]
         assert not pending(await c.threads.get_state(t.id))
         with pytest.raises(PendingInterrupt): await c.runs.resume(t.id, response)
+        answer = (await c.runs.list(thread_id=t.id))[0]
+        assert (answer.kind, answer.predecessor_id, answer.state) == ("resume", first.id, "succeeded") and answer.id != first.id
+        assert effects == {"approve": ["test"], "reject": [], "edit": ["edited"]}[kind], "a repeated decision executes nothing"
 
 async def test_stop(tmp_path):
     async with Adapter.open(tmp_path) as c:
@@ -227,6 +238,9 @@ async def test_close_releases_native_resources(tmp_path):
     import threading
     workers = [th.name for th in threading.enumerate() if "_connection_worker_thread" in th.name]
     assert not workers, f"SQLite connection threads still running: {workers}"
+    # R16: the guarded Store shim found and ended the upstream batch task; no liveness lock or claim is left.
+    assert store._task.done() and list((tmp_path / "owners").iterdir()) == []
+    with pytest.raises(Exception): c._db.conn.execute("SELECT 1")
     async with Adapter.open(tmp_path) as c:
         c.agents.register("agent", graph(c))
         assert text_of((await c.threads.get_state(t.id)).values["messages"][-1]) == "hello"
@@ -340,7 +354,8 @@ async def test_fork_from_checkpoint(tmp_path):
         assert text_of((await c.threads.get_state(t.id)).values["messages"][-1]) == "answer3: one | two edited"
         history = await c.threads.get_history(t.id)
         before_answer = next(s for s in history if s.next == ("model",) and s.values["messages"][-1].content == "two edited")
-        parts = [p async for p in c.runs.stream(t.id, None, config=before_answer.config)]
+        with pytest.raises(ValueError, match="replay=True"): await c.runs.invoke(t.id, None, config=before_answer.config)
+        parts = [p async for p in c.runs.stream(t.id, None, config=before_answer.config, replay=True)]
         assert parts
         latest = await c.threads.get_state(t.id)
         assert text_of(latest.values["messages"][-1]) == "answer4: one | two edited" and len(latest.values["messages"]) == 4
@@ -348,6 +363,13 @@ async def test_fork_from_checkpoint(tmp_path):
         assert any(text_of(s.values["messages"][-1]) == "answer2: one | two" for s in await c.threads.get_history(t.id) if s.values.get("messages"))
         other = await c.threads.create("agent")
         with pytest.raises(ValueError): await c.runs.invoke(other.id, prompt("x"), config=end_of_first.config)
+        # a checkpoint ID that is not this thread's is refused before anything runs (R01)
+        from langgraph_serverless_adapter import CheckpointNotFound
+        foreign = {"configurable": {"checkpoint_id": end_of_first.config["configurable"]["checkpoint_id"]}}
+        with pytest.raises(CheckpointNotFound): await c.runs.invoke(other.id, prompt("x"), config=foreign)
+        with pytest.raises(ValueError, match="checkpoint_map"): await c.runs.invoke(t.id, prompt("x"), config={"configurable": {"checkpoint_map": {"": "x"}}})
+        assert [r.kind for r in reversed(await c.runs.list(thread_id=t.id))] == ["run", "run", "replay", "replay"]
+        assert await c.runs.list(thread_id=other.id) == [], "a refused admission is not a run"
 
 async def test_status_and_reads_without_a_graph(tmp_path):
     # A21, A22: the thread row records how its latest run ended, and a thread stays readable when its agent is gone.
@@ -383,7 +405,7 @@ async def test_status_and_reads_without_a_graph(tmp_path):
         assert (await c.threads.get_history(t.id, agent="reader", limit=1))[0].values["messages"] == messages
         with pytest.raises(AgentNotFound): await c.threads.get_state(t.id, agent="missing")
         with pytest.raises(ThreadNotFound): await c.threads.get_checkpoint("00000000-0000-4000-8000-000000000000")
-        assert not list((tmp_path / "locks").glob("00000000*"))
+        assert not (tmp_path / "locks").exists()
     async with Adapter.open(tmp_path, error_text=lambda e: str(e).replace("sk-secret", "[redacted]")) as c:
         c.agents.register("agent", graph(c, script=script, tools=[record], interrupt_on={"record": True}))
         await c.runs.resume(t.id, response)
@@ -418,7 +440,8 @@ async def test_namespace_and_concurrent_row_writes(tmp_path):
         # Row writes from many tasks are serialized: none is lost.
         await asyncio.gather(c.runs.invoke(t.id, prompt("hello")), *(c.threads.update(t.id, title=f"t{i}") for i in range(20)))
         row = await c.threads.get(t.id)
-        assert row.status == "idle" and row.title.startswith("t") and (await c.store.aget(("my-app", "threads"), t.id)) is not None
+        assert row.status == "idle" and row.title.startswith("t")
+        assert await c.store.asearch(("my-app",), limit=5) == [], "the catalogue is not kept in the native Store any more"
     async with Adapter.open(tmp_path) as c:
         assert await c.threads.list() == []  # the default catalog is another namespace
     with pytest.raises(ValueError):

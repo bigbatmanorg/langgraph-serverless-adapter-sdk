@@ -1,25 +1,179 @@
 # Architecture
 
 ```
-CLI / Desktop / future HTTP adapter (not here)
+application: CLI / desktop / local worker (not here)
              |
-  langgraph-serverless-adapter
-  agents | threads | runs | client
+  langgraph-serverless-adapter      one event loop per client, any number of clients and processes per data root
+  agents | threads | runs | maintenance
              |
-  caller-created native compiled graph
-       Deep Agents / LangGraph
+  caller-created native compiled graph (LangGraph, Deep Agents)
              |
-  AsyncSqliteSaver + AsyncSqliteStore
+  checkpoints.sqlite   native AsyncSqliteSaver   the only authority for graph state and history
+  store.sqlite         native AsyncSqliteStore   application memory; the SDK stores nothing in it
+  runtime.sqlite       SDK catalogue             threads, runs, queue, claims, durable run events
+  owners/<client>.lock one liveness lock per open client
 ```
 
-## Decisions
+## Ownership
 
-- Async-only, one event loop per client. Any number of clients and processes may open one data root: SQLite (WAL) is the shared medium and a per-thread OS file lock (`locks/<thread-id>.lock`) admits one run or deletion per thread across all of them. The lock dies with its process, so a crash never leaves a thread locked. The lock file is removed with its thread, and an operation on an ID that names no thread removes the file it created. Schema setup at open is serialized (`.adapter.lock`), and so is each write of a thread row (`catalog.lock`, held for that one read-modify-write and never for a run). Processes do not notify each other; another process sees committed state through reads. No server or global mutable state. Caller owns the graph construction, model and custom tools; runtime owns the default saver and store. Register graphs with these exact resources. A named factory can build a native graph for a thread from immutable thread metadata. Factories are invoked for each operation and must produce compatible graph topology and state; they are not persisted. Re-register names on reopen. Runtime does not dispose caller-owned tools/MCP clients/models. On close the runtime also cancels the native Store's internal batch task: upstream `AsyncBatchedBaseStore` ends it only on garbage collection, which never happens while the closed client or a caller-held graph still references the Store (verified against a direct upstream script). This is the one place the adapter touches an upstream private attribute (`_task`, guarded); re-check it when updating `langgraph`.
-- Thread is the native `thread_id` plus small JSON metadata. Thread catalog is a private namespace in native Store (default `("langgraph-serverless-adapter", "threads", "v1")`, chosen with `Adapter.open(namespace=...)`; every client of a directory must use the same one), not a new database. Native checkpointer is the only authority for graph state/history. Thread creation works before first checkpoint. Store search is paged and returned in native order, most recently written row first (one-second resolution upstream); a run start and a run end rewrite the row so active threads lead the list. `threads.list(filter=...)` is the native Store filter. No extra transcript.
-- `runs.invoke` delegates to `ainvoke`, `runs.stream` delegates to `astream` with V2 default (`messages`, `updates`, `custom`; `subgraphs=True`, `durability="sync"`). Native parts unchanged. V3 is experimental; callers may use native graph APIs separately but must not bypass SDK ownership while active. We chose stable V2 first instead of writing a V3 adapter; native API options forwarded. Native `Command(resume=...)` works only with a pending interrupt. An incomplete non-interrupt checkpoint is never silently replayed: upstream re-executes unfinished steps only when resuming (`None` input, a `Command`, or a repeated `run_id`), and the SDK refuses exactly those. New input is a new run, for which upstream discards the unfinished steps and Deep Agents patches a dangling tool call, so a stopped, failed or crashed thread stays usable. Naming a `checkpoint_id` in `config` is explicit native time travel on the same thread (fork with new input, or replay with `None`); this is the only way to re-execute, and it is the caller's decision. `checkpoint_ns` and other thread IDs remain refused.
-- One run or deletion per thread, different threads may overlap; state reads are not mutations, and neither is `threads.update`: title and metadata are not the run's, so they can change while the thread runs (a deleting thread refuses them). In-process task ownership, no scheduler. A run is one task that forwards native parts to whoever is listening: `runs.stream` starts a run and owns it (closing the iterator cancels it), `runs.start` starts one with no owner, `runs.attach` listens to the active run. Each listener has a bounded queue (64) with intentional backpressure: a listener that stops reading without closing its iterator stalls the run, so use `async with contextlib.aclosing(...)`. With no listener, parts are dropped; nothing is buffered or replayed, and a late listener gets later tokens plus the complete messages in `updates` parts. Explicit stop or SDK close cancels the run. Stop is cooperative Python cancellation, not guarantee of killing blocking code or subprocess descendants. No token persistence or custom events.
-- The thread row records the latest run: `busy` when it is admitted, then `idle` (finished, or stopped), `interrupted` (the latest checkpoint waits on a native interrupt) or `error` with `Thread.error` (text from `error_text`, by default the exception's type and message). The outcome is written before the thread's lock is released, so whoever finds the thread free also finds its outcome. A process that dies leaves `busy` behind; a reader that finds `busy` on a thread nobody holds reports `error` with a fixed text, without rewriting the row. Admission errors are not runs and change nothing. `runs.busy` answers across processes by probing the thread's lock (taking it for an instant when it is free).
-- Reading without the thread's agent: `threads.get_interrupts` and `threads.get_checkpoint` use the checkpointer alone. State values need a graph, because a graph may store a channel as deltas that only its reducer can rebuild (Deep Agents does for `messages` and `files`); `get_state(agent=...)` and `get_history(agent=...)` read through any other registered graph with a compatible state schema.
-- Thread deletion sets durable `deleting` tombstone before deleting checkpoints, then removes metadata. Interrupted deletion is retried explicitly with same ID; no runs allowed. Store application namespaces aren't deleted automatically (ownership unknown).
-- No security claim for shell execution. Caller configures sandbox and approvals. Tools/middleware are native Python and trusted by SDK. No automatic retry of destructive tools. `configurable.thread_id` cannot override SDK identity, run checkpoint_id/ns disallowed; native time travel is separate. Metadata is JSON, no credentials. Applications own model auth and serialization to JSON.
-- Python package only. Runtime dependencies are `langgraph`, `langgraph-checkpoint-sqlite` and `filelock`, as version ranges; Deep Agents and LangChain are the caller's choice (extras `deepagents`, `openai`). The suites run against the exact versions in `uv.lock`; widen a range only with native acceptance. Storage is local SQLite plus OS file locks: "serverless" here means no Agent Server, not a cloud-function runtime.
+| Owned by the SDK | Owned by the caller |
+|---|---|
+| thread and run lifecycle, admission, the queue | graph construction, model, tools, middleware, credentials |
+| `runtime.sqlite`, the saver and Store connections | what is stored in the Store, workspace, files, Git |
+| fan-out of native stream parts, durable run events | UI projection of parts and events |
+| finalizing resources handed to a run's scope | long-lived graphs, models, MCP clients, process policy |
+
+Graphs are registered in memory by name (`agents.register`, `register_factory`) and must use the client's own saver and Store. Python callables and credentials are never serialized. At admission a run captures the graph object, the registration's binding (`name#n:graph|factory`) and its optional caller revision; they do not change for the attempt, whatever is re-registered meanwhile. Graph compatibility across restarts is the caller's responsibility; a missing registration is `AgentNotFound`.
+
+## One catalogue
+
+`runtime.sqlite` is the single writable catalogue (schema version in `PRAGMA user_version`):
+
+- `threads`: identity, agent, title, JSON metadata, times, archive flag, state (`active`, `creating`, `deleting`), readiness (`status`, `error`, `last_run_id`), fork lineage.
+- `runs`: one row per accepted attempt (see below), `seq` is the admission order.
+- `events`: `(run_id, seq)` durable run events.
+- `claims`, `claim_groups`: who owns which thread right now, and which concurrency groups it counts against.
+- `meta`: limits per namespace, migration markers.
+
+It is opened in WAL mode with `synchronous=NORMAL` and used synchronously from the event loop. Every transition is one short `BEGIN IMMEDIATE` transaction containing no `await`: that is what makes check-then-act atomic inside a process, and SQLite's write lock makes it atomic across processes. Consequences accepted: a transaction blocks the loop for its duration (sub-millisecond; bounded by `busy_timeout` if another process holds the write lock), and after an OS crash or power loss the last committed transactions may be missing while the file stays consistent — a missing terminal record then reads as a `lost` run, never as a success. `namespace` partitions threads, runs and limits; claims and liveness are per data root.
+
+Native checkpoints are never duplicated here. A run row holds references (checkpoint IDs), not state or transcript. The input of a *queued* run is stored (with the checkpointer's own serializer) until it starts, then cleared.
+
+## Coordination and lock order
+
+There is no lock file per thread. Exclusivity is a row: `claims.thread_id` is a primary key, inserted in the admission transaction and deleted in the transaction that records the outcome. A claim names its owner, a random ID of one open client. Each client holds `owners/<owner>.lock` (`flock`) for as long as it is open; the OS releases it when the process ends.
+
+- **Is an owner alive?** Try the owner's liveness lock without waiting. This never touches anything admission uses, so asking (`runs.busy`, lists, a waiting dispatcher) cannot make another client's admission fail, and a live run can never be taken for a dead one: the lock is only obtainable after its holder is gone.
+- **Reconciliation.** A client that finds a claim, a `running` run or a `queued` run of a dead owner acquires that owner's lock (the proof), then in one transaction marks its `running` runs `lost` (thread `status="error"`), its `queued` runs `held`, and deletes its claims. Afterwards it records the latest checkpoint as the lost run's end reference and removes the lock file. This happens at open for every dead owner and lazily wherever one is met, so stored state, filters and reads agree.
+- **Lock files.** The liveness file of an owner is removed only by that owner on a clean close, or by a reconciler holding its lock. Owner IDs are never reused, so no later process can want it: no inode can be split between two holders. `.adapter.lock` is never removed.
+
+Order, outermost first; nothing is held across graph, model or tool execution or across a subscriber:
+
+1. `.adapter.lock` — only inside `Adapter.open` (schema setup, migration, recovery, limits).
+2. the SQLite write transaction on `runtime.sqlite` — one transition, no `await` inside.
+3. the native saver's own `asyncio.Lock` — only around the fork copy and maintenance counts, never inside (2).
+
+A probe of a liveness lock is non-blocking and takes no other lock.
+
+Known limits of this scheme: `flock` is advisory and local (not for network filesystems). The lock's file descriptor is not inherited across `exec` (ordinary subprocesses), but a child created by a bare `fork` without `exec` (for example `multiprocessing` with the fork start method) shares it: while such a child lives, its parent still looks alive after dying, and the parent's runs stay `running` until the child exits. Windows uses an untested `msvcrt` branch.
+
+## Runs
+
+```
+              enqueue                    dispatch                 native interrupt
+ (rejected) <-------- admission ----> queued ----> running ---------------------> waiting_interrupt
+  no record             |                |  ^         |  \-- finished ----------> succeeded
+                        | admitted       |  | release  |  \-- raised ------------> failed
+                        +----------------|--+---------> \-- cancelled ----------> cancelled
+                                         v  |            \-- owner died --------> lost
+                                 owner closed/died: held ----> cancelled
+```
+
+- Admission (`Runs._admit`) is the only way a run starts; `invoke`, `stream`, `start`, `resume` and a dispatched queued run all pass through it or its dispatch twin and through the same `_prepare` validation. Order: validate config and identity → take the claim and capacity in one transaction → build the graph and validate against committed native state *under the claim* (pending interrupt, incomplete checkpoint, explicit checkpoint exists, stale decision) → insert the run as `running` and mark the thread busy in one transaction → start the task. A failure before the insert releases the claim and leaves **no run**: a rejected admission is an exception for the caller, not a record.
+- A run is two tasks: the body (the native `ainvoke` / `astream`) and a supervisor that only waits for the body and then finalizes. Cancellation is sent to the body; the supervisor is never cancelled by the SDK, so the outcome is recorded even if the body is cancelled before its first instruction.
+- Finalizing: caller cleanups (bounded), read the latest checkpoint, then one transaction that sets the final state, the thread's readiness, the terminal event and removes the claim. Only after that commit are waiters released and is the thread admissible again.
+- `waiting_interrupt` is final for the attempt and holds no claim and no capacity. `runs.resume` is a new run (`kind="resume"`, `predecessor_id`) and the old record is kept.
+- If the final transaction fails, the outcome stays in memory, is retried on the next admission, on every tick and at close, and `diagnostics()["degraded"]` is true. The catalogue keeps saying `running` (truthfully: not recorded), the thread stays claimed, and if the client ends first the run becomes `lost`. An awaiting caller still receives the native result or error.
+- The application `Run.id` is never the native `run_id`. It travels as `config["metadata"]["lsa_run_id"]` (and so appears in checkpoint metadata). The native `run_id` stays the caller's; upstream uses a repeated one to re-enter an unfinished run, which is refused.
+
+Never re-executed implicitly: input `None` without a named checkpoint, a `Command` or a repeated native `run_id` on an unfinished non-interrupt checkpoint. New input is a new run for which upstream discards the unfinished steps. Re-execution is explicit: a named `checkpoint_id` of the same thread plus `replay=True`.
+
+## Limits and the queue
+
+`Limits(max_concurrent, groups, max_queued)` are stored per namespace and read inside every admission transaction, so every client enforces the same values. A client that opens with different limits while another client is alive is refused (`LimitsConflict`); `limits=None` adopts the stored ones.
+
+A queued run is a row in state `queued` with an owner: the client that accepted it and is able to build its graph. Each client's ticker dispatches **its own** queued runs: in one transaction it walks all queued runs of the namespace oldest first, treats the first queued run of each thread as that thread's head (FIFO per thread), skips heads whose thread is claimed or whose group is full (no head-of-line blocking of other groups), stops when the global cap is used, counts ready runs of other live clients against capacity (so it never overtakes them) and claims the ready ones it owns. A claimed run then passes the same `_prepare` as an immediate one; if that fails (agent no longer registered, thread now waits on an interrupt) the run is `failed` with `reason="dispatch"`.
+
+Wake-ups: a local run ending, an enqueue, a release, and a poll every `poll_interval` (default 0.25 s) while the client has active or queued work, which is also how capacity freed by another process is noticed. An idle client does not poll.
+
+Immediate admission never overtakes queued work on its own thread (a `held` run is out of the queue and blocks only archiving), and competes with queued work of other threads for free capacity at the instant of the call. A queue never survives its client as runnable work: on close and on owner death queued runs become `held`, and stay so until some client calls `runs.release` (it becomes the owner) or `runs.cancel`. If no live client can build the agent, the run waits in its owner's queue until dispatch fails it, or is held when that owner goes.
+
+## Streams and events
+
+Two channels, deliberately different:
+
+| | live native parts | durable run events |
+|---|---|---|
+| API | `runs.stream`, `runs.attach`, `events(transient=True)` | `runs.events` |
+| content | upstream V2 parts, unchanged (tokens, updates, custom, subgraph namespaces) | small typed records, no content |
+| scope | the owning process | any process |
+| loss | lossy for a slow reader, marked | none, except bounded retention, marked |
+| replay | no | yes, by sequence |
+
+**Live.** One producer per run drains `graph.astream` continuously and offers each part to a hub. Each observer has a ring bounded by part count and approximate bytes (`observer_buffer`, default 4096 / 8 MiB). An overflowing ring drops its oldest parts and the reader next receives one `{"type": "adapter.lag", "ns": (), "data": {"dropped": n}}`. The producer never awaits an observer, so a paused, abandoned or cancelled observer costs at most its ring; with no observers nothing is buffered. The hub lives and dies with the run. `runs.stream` is the same mechanism plus ownership: closing it cancels the run.
+
+**Durable.** Events carry `run_id`, `thread_id`, `sequence` (1, 2, 3… per run, no holes), timestamp, native namespace, kind and a JSON payload:
+
+| kind | payload |
+|---|---|
+| `run.queued`, `run.held`, `run.released`, `run.cancel_requested` | reason where there is one |
+| `run.started` | kind, agent, start checkpoint |
+| `interrupt.resolved` | checkpoint, predecessor run, interrupt IDs (on the resuming run) |
+| `step` | completed node names and, for messages they produced: type, ID, tool-call IDs and names, tool result status, usage as reported |
+| `interrupt` | interrupt IDs and their value if it is small JSON, else `value_omitted` |
+| `gap` | how many events were not kept (retention limit or a storage fault) |
+| `run.succeeded` / `failed` / `cancelled` / `waiting_interrupt` / `lost` | end checkpoint, reason or error type, interrupt IDs, cleanup report |
+
+`step` and `interrupt` are projected from native `updates` parts, so they exist for streamed runs (`stream`, `start`, queued); `invoke` records lifecycle events only. Nothing is invented: a tool call appears when upstream emitted it. Message text, tool arguments and results are **not** stored; completed native state is the transcript. No partial text is persisted, and a transaction is written per step, never per token. A run keeps at most `event_limit` step events (default 2000) and a payload at most `event_bytes` (default 16 KiB; larger ones are replaced by a truncation marker); what was not kept is counted in one `gap` event before the terminal event and in `Run.events_dropped`. The terminal event and the run's final state commit together.
+
+**Following.** `runs.events` reads the run's state and then its events after the cursor. Because the terminal event commits with the state, a final state read first guarantees the query after it sees every event: a client joining during finalization gets everything and stops. A follower of a run in its own process waits on an in-memory signal; otherwise it polls committed rows every `poll_interval`. After `maintenance.prune_events`, a cursor older than what is kept first receives a non-durable `resync` event with the run's state and checkpoint references.
+
+## Interrupts, stop, close
+
+`threads.get_pending_interrupts` returns the native `Interrupt` objects with the checkpoint they were raised at and the run that ended on them. `runs.resume(..., checkpoint_id=, run_id=)` checks both under the thread's claim and raises `StaleDecision` before anything executes; a second answer to the same interrupt finds none pending (`PendingInterrupt`). Because approve, cancel, delete, replay and fork all need the same claim, one of two concurrent operations wins and the other gets `ThreadBusy`.
+
+`runs.cancel` / `runs.stop` call the run's `on_cancel` hooks, then cancel its task, then wait for the outcome. From a process that does not own the run, `cancel` stores a request; the owner applies it at its next tick (at most `poll_interval` later, measured in `test_recovery.py`), and the returned record is still `running` until the run actually stops. If the owner is gone the run is reconciled to `lost`, not reported cancelled.
+
+`close()` cancels the client's running runs (`cancelled`, reason `client_closed`), waits for their outcomes and cleanups and for admissions and reads in progress, turns its queued runs into `held`, lets waiting event followers read what was committed, then closes storage and releases its liveness lock.
+
+## Resource scopes
+
+Each run has a `RunScope`, available to `setup=` at admission and to graph code through `current_run()`. Cleanups run last-in first-out exactly once after the body stopped, each isolated, within `cleanup_timeout` in total; errors and a timeout (`uncertain`) are stored in `Run.cleanup` and the terminal event and never replace the run's own outcome. `on_cancel` hooks run once when cancellation is requested. If `setup` fails, what it acquired is released and the run is `failed` without the graph starting. The SDK closes nothing it was not given. It is not a process supervisor: hooks do not run after `SIGKILL` of the SDK's own process, and code that ignores cancellation is only reachable through a hook the caller wrote.
+
+## Forks
+
+`threads.fork` creates an independent thread whose native history is what the selected **completed** root checkpoint depends on.
+
+What upstream offers: `BaseCheckpointSaver.acopy_thread` is documented but `AsyncSqliteSaver` 3.1 does not implement it (nor `aprune`), and a copy through `aput` cannot reproduce pending writes or parent links faithfully. So one module, `checkpoints.py`, copies rows of the native `checkpoints` and `writes` tables byte for byte with `INSERT … SELECT`, changing only `thread_id`:
+
+- it verifies both tables have exactly the columns it knows and refuses otherwise;
+- it runs on the saver's own connection, under the saver's own lock, in one SQLite transaction: the target gets every row or none;
+- in the root namespace it takes the selected checkpoint and its parent chain (what delta channels — Deep Agents' `messages` and `files` — are rebuilt from) with all their writes; no checkpoint of another branch and none written later;
+- in every other namespace (a subgraph that keeps its own checkpoints) it takes the newest checkpoint written before the selected one and its chain — the checkpoint upstream itself loads for a parent addressed at that point (`ReplayState`).
+
+Checkpoint blobs and metadata hold no thread ID (upstream excludes it), so nothing in the copy points at the source. Checkpoint IDs are kept, which keeps task IDs and channel versions valid.
+
+Procedure, under an exclusive claim of the source (a running source is `ThreadBusy`): read the checkpoint; require it to be completed — no pending step, interrupt or write — otherwise `UnsafeFork` before any target exists; insert the target row in state `creating` (invisible, unrunnable) with a claim; copy; read the target back through the graph and compare its head ID and materialized values with the source's; set the target `active`. Any failure removes the target's checkpoints and row. If the process dies in between, the next open finds a `creating` thread without a live claim and removes it. Nothing is executed at any point.
+
+A pending approval or a mid-step checkpoint is refused rather than cloned, because the clone would carry an authorization or a half-done tool call into a second thread. Not copied: Store data (shared between threads as the graph addresses it), files, workspace, external effects. One documented difference from same-thread time travel: a fork continues a stateful subgraph from its state as of the selected checkpoint, while native time travel *with new input* on the same thread continues such a subgraph from its newest checkpoint of any branch (`test_fork.py::test_fork_carries_nested_subgraph_state`).
+
+A thread keeps its whole lineage (source thread and checkpoint IDs, nearest first) in its own row, so `get_ancestry` still answers after an ancestor is deleted. Deletion never cascades.
+
+## History and retention
+
+History is read through the native APIs with `limit` and a checkpoint-ID cursor (`history_page`, `iter_history`, `checkpoints_page`); `get_history` keeps its shape with a default limit. New checkpoints are newer than any cursor, so paging is stable while a thread grows. A page lists all branches in checkpoint order; follow `parent_config` for one branch.
+
+Retention is explicit; nothing destructive runs in the background.
+
+- `prune_runs` and `prune_events` delete finished run records and old events, with a dry run by default. Never removed: queued, held and running runs; each thread's latest run; a predecessor a kept run names; a run's terminal event. Native state is unaffected.
+- **Checkpoints are not pruned selectively.** The installed saver has no prune, and removing rows by hand can silently empty delta channels, cut branches and orphan pending writes. `prune_checkpoints` raises `Unsupported`. To reclaim space: `threads.delete` (whole history), or `threads.fork` of the latest completed checkpoint followed by deleting the source (keeps only the path to that checkpoint), with `maintenance.backup` first. `VACUUM` is not issued by the SDK.
+- `threads.delete`: tombstone (`state="deleting"`) → native `adelete_thread` → runs, events and the row, and the claim. A failure in the middle leaves the tombstone; calling delete again finishes. Queued or held runs of the thread are removed with it. Store data is left alone.
+
+## What is and is not atomic
+
+`runtime.sqlite` and `checkpoints.sqlite` are separate files; nothing spans them atomically. Each gap has a defined reading:
+
+| Interrupted between | State left | Reading |
+|---|---|---|
+| claim and run insert (admission) | a claim of a dead owner, no run | reconciled away; no run existed |
+| run insert and first checkpoint | `running`, no new checkpoint | `lost`, `end_checkpoint_id` is the old head; next input continues |
+| a graph step and the next | `running`, unfinished checkpoint | `lost`; next input makes upstream discard the unfinished step; nothing is replayed |
+| last checkpoint and terminal record | graph finished, run `running` | `lost` (the outcome was not recorded; not called success); state is complete and usable |
+| terminal record written | final | stands, even if the process dies right after |
+| fork: target row and copy / validation | thread `creating` | removed at next open |
+| delete: tombstone and checkpoint deletion | thread `deleting` | delete again |
+| migration: marker commit and Store cleanup | both catalogues hold the rows | next open finishes the cleanup |
+
+## Dependencies
+
+Runtime: `langgraph` and `langgraph-checkpoint-sqlite` (which brings `aiosqlite`), plus the standard library (`sqlite3`, `fcntl`). The ranges are narrow because the fork copy is verified against these release lines; widening them needs the fork and migration suites to pass on the new versions. Upstream's experimental V3 stream format is not used; V2 is the default and all native options are forwarded.

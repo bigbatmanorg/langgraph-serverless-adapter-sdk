@@ -1,98 +1,167 @@
 # Public API
 
-All async methods must be called on the loop that opened the client. Exceptions from upstream propagate unchanged. `AdapterError` subclasses are application-boundary errors, not provider errors.
+Everything is async and must be called on the event loop that opened the client. Upstream exceptions propagate unchanged; `AdapterError` subclasses are SDK boundary errors. Everything public is importable from `langgraph_serverless_adapter`.
 
-| Operation | Contract |
+## Client
+
+```python
+async with Adapter.open(data_dir, *, namespace=..., error_text=None, limits=None, poll_interval=0.25,
+                        event_limit=2000, event_bytes=16384, observer_buffer=(4096, 8 * 1024 * 1024),
+                        cleanup_timeout=10.0) as c: ...
+```
+
+| | |
 |---|---|
-| `async with Adapter.open(path, namespace=..., error_text=...) as c` | Open native resources in a data directory that other processes may also have open; close on exit. `namespace` is the Store namespace of the thread catalog (same for every client of the directory). `error_text(exception) -> str` chooses what a failed run stores in `Thread.error`; redact secrets there. |
-| `await c.close()` | Idempotent; stop active runs and wait for SDK resource operations. |
-| `c.checkpointer`, `c.store` | Native upstream objects; do not close them independently. |
-| `c.agents.register(name, graph)` | In-memory registration; compiled graph must use the exact client saver and Store. |
-| `c.agents.register_factory(name, factory)` | Sync/async factory taking Thread; graph must use client resources; no persisted code. |
-| `c.agents.unregister(name)` | Forget a name so a new graph can be registered under it (for example after a model change). Runs already started keep their graph. |
-| `c.agents.get(name)`, `c.agents.list()` | Return registered graph or factory; names sorted. |
-| `await c.threads.create(agent, title='', metadata=None)` | Create a persistent UUID-backed thread; agent must be registered. |
-| `await c.threads.get(thread_id)` | Return metadata including deletion tombstone if any. |
-| `await c.threads.list(limit=100, offset=0, filter=None)` | Native Store page, most recently active first (creation, update or run start; one-second resolution). `filter` is the native Store filter on Thread fields, e.g. `{"agent": "coder"}` or `{"metadata.project": "x"}`. |
-| `await c.threads.update(thread_id, title=..., metadata=...)` | Replace supplied title/metadata fields. JSON metadata only. No agent reassignment. Allowed while the thread runs; `ThreadBusy` only while it is being deleted. |
-| `await c.threads.delete(thread_id)` | Durable tombstone, native checkpoint deletion, remove catalog row; retry safe. Does not delete arbitrary agent Store data. |
-| `await c.threads.get_state(thread_id, config=None, agent=None, **kwargs)` | Native StateSnapshot; pass through read options. Allowed while the thread runs. `agent` names another registered graph to read through when the thread's own cannot be built. |
-| `await c.threads.get_history(thread_id, config=None, agent=None, **kwargs)` | Native StateSnapshot list, newest first. Pass limit for large histories. |
-| `await c.threads.get_interrupts(thread_id)` | Native `Interrupt` objects the latest checkpoint waits on, read from the checkpointer without any graph. |
-| `await c.threads.get_checkpoint(thread_id, config=None)` | Native `CheckpointTuple` (or None), without any graph. Raw: delta channels are not materialized. |
-| `await c.runs.invoke(thread_id, input, config=None, **kwargs)` | Native result from `ainvoke`; default sync durability. |
-| `c.runs.stream(thread_id, input, config=None, **kwargs)` | Async iterator of native graph parts; V2 defaults; no new event schema. Closing it stops the run. |
-| `await c.runs.start(thread_id, input, config=None, **kwargs)` | Begin the same streamed run without a consumer. Returns once admitted; admission errors raise here. |
-| `c.runs.attach(thread_id)` | Async iterator of the active run's native parts from now on, for any number of observers. Ends when the run ends, raising its error or `RunStopped`; empty if the thread is idle. Closing it only detaches. |
-| `await c.runs.resume(thread_id, response, **kwargs)` | Native `Command(resume=response)` using same thread, only pending interrupt. Stream a Command directly for resumed streaming. |
-| `await c.runs.stop(thread_id)` | Return True if a run was stopped; False if idle. |
-| `await c.runs.busy(thread_id)` | Whether a run or deletion holds the thread now, in any client or process sharing the directory. |
-| `c.runs.active()` | Active thread IDs. A run is one in-memory invocation; no persisted run registry. |
+| `data_dir` | A private local directory. Other clients and processes may have it open. Created with mode 0700 if missing. |
+| `namespace` | Tuple of strings partitioning the catalogue; clients using different namespaces do not see each other's threads, runs or limits. Thread exclusivity is per data root. |
+| `error_text(exc) -> str` | What a failed run stores in `Run.error` / `Thread.error`. Default: type and message with credentials redacted (`redact`), 1000 characters. |
+| `limits` | `Limits(max_concurrent=None, groups={}, max_queued=100)`. Stored per namespace; `None` adopts the stored value. Different limits while another client is alive: `LimitsConflict`. |
+| `poll_interval` | Upper bound, in seconds, on noticing another process's cancel request or freed capacity. |
+| `event_limit`, `event_bytes` | Maximum `step` events kept per run and maximum JSON size of one event payload. |
+| `observer_buffer` | `(parts, bytes)` kept per live observer before it is told it lagged. |
+| `cleanup_timeout` | Seconds a run's resource cleanup may take in total. |
 
-`Thread` is a frozen dataclass with `id`, `agent`, `title`, `metadata`, `created_at`, `updated_at`, `deleting`, `status` and `error`. Metadata is a detached JSON object (not an implicit mutable store). Configuration never overrides the selected native thread ID, and subgraph namespace execution is not supported through `runs`. Caller can use upstream state history and Store APIs directly for advanced operations, taking responsibility for ownership and recovery.
+`c.checkpointer`, `c.store`: the native `AsyncSqliteSaver` and `AsyncSqliteStore`; compile graphs with them, do not close them. `await c.close()`: idempotent; see "Close". `c.diagnostics() -> dict`: SDK, schema and upstream versions, owner ID, namespace, limits, threads, runs by state, `queued` / `held` / `running`, `active_here`, events and bytes, dropped counters, file sizes, `degraded` / `unrecorded_outcomes`. No content and no credentials.
 
-## Thread status
+Errors at open: `SchemaMismatch` (newer schema, an older SDK using the root), `LimitsConflict`, `TimeoutError` (setup lock).
 
-`Thread.status` is the outcome of the latest run: `idle`, `busy`, `interrupted` or `error` (with `Thread.error`). It survives a restart and is a field the native filter understands:
+## Agents
+
+| | |
+|---|---|
+| `c.agents.register(name, graph, *, revision=None)` | A compiled graph using this client's saver and Store (`ValueError` otherwise). `revision` is any JSON value recorded with each run. |
+| `c.agents.register_factory(name, factory, *, revision=None)` | `factory(thread) -> graph`, sync or async, called at each admission and read; must return compatible graphs. Nothing is persisted. |
+| `c.agents.unregister(name)`, `get(name)`, `list()` | Runs already started keep their graph. `AgentNotFound` for unknown names. |
+
+## Threads
+
+`Thread`: `id`, `agent`, `title`, `metadata`, `created_at`, `updated_at`, `activity_at`, `archived`, `deleting`, `status`, `error`, `parent_id`, `parent_checkpoint_id`, `last_run_id`. `status` is readiness after the latest run: `idle`, `busy`, `interrupted`, `error`. Why a run ended (cancelled or completed, failed or lost) is on its `Run`.
+
+| Method | Contract |
+|---|---|
+| `create(agent, *, title="", metadata=None) -> Thread` | New UUID thread; the agent must be registered; metadata must be a JSON object. |
+| `get(thread_id) -> Thread` | `ThreadNotFound` for unknown, malformed or not yet visible IDs. |
+| `list(*, limit=100, offset=0, filter=None, agent=None, status=None, archived=False, parent_id=None, metadata=None) -> list[Thread]` | Most recently active first (creation or run start), ties by ID descending. `archived`: `False` hides archived threads, `True` returns only them, `None` both. `metadata={"k": v}` and `filter={"metadata.a.b": v, "agent": ...}` are equality filters; anything else raises `ValueError`. |
+| `page(*, limit=50, cursor=None, ...same filters) -> Page` | Keyset paging in the same order; pass `next_cursor` back. A thread that does not change is returned exactly once; one that becomes active while paging moves to the front and may be seen again or missed. No query reads more than a page. |
+| `update(thread_id, *, title=..., metadata=...) -> Thread` | Replaces the given fields. Allowed while running and while archived; `ThreadBusy` while deleting. |
+| `archive(thread_id)`, `restore(thread_id) -> Thread` | Archive hides the thread from default listings and makes runs raise `ThreadArchived`. Nothing is deleted or cancelled: a thread with a running, queued or held run is refused with `ThreadBusy`. Reads, updates, fork (as source) and delete still work. Idempotent; never implicit. |
+| `delete(thread_id) -> None` | Tombstone, native checkpoints, then runs, events and the row. `ThreadBusy` while a run or another exclusive operation holds it. Idempotent; call again after a failure. Forks of the thread are unaffected. Store data is not touched. |
+| `fork(thread_id, *, checkpoint_id=None, title=None, metadata=None, agent=None, fork_metadata=None) -> Thread` | New independent thread with the source's history up to a completed checkpoint (latest by default); title and metadata default to the source's. Executes nothing; records no run. `ThreadBusy` if the source is held, `CheckpointNotFound`, `UnsafeFork` for a checkpoint with a pending step, interrupt or write, `AgentNotFound`, `SchemaMismatch`. An empty source gives an empty fork. |
+| `get_ancestry(thread_id) -> list[Lineage]` | Fork ancestors nearest first: `thread_id`, `checkpoint_id`, `exists`, `metadata`. Answered from the thread's own record. |
+| `get_state(thread_id, *, config=None, agent=None, **kwargs)` | Native `StateSnapshot` of the latest (or named) checkpoint: committed state only; a partial answer of a running or crashed step is not in it. `agent` reads through another registered graph. |
+| `get_history(thread_id, *, config=None, agent=None, limit=100, **kwargs) -> list` | Native snapshots, newest first. `limit=None` for all. |
+| `history_page(thread_id, *, limit=50, before=None, agent=None) -> Page`, `iter_history(thread_id, *, before=None, agent=None, page_size=50)` | Bounded history; the cursor is a checkpoint ID. All branches in checkpoint order. |
+| `checkpoints_page(thread_id, *, limit=50, before=None) -> Page` | The same, as raw native `CheckpointTuple`s without any graph. |
+| `get_checkpoint(thread_id, *, config=None)` | Native `CheckpointTuple` or `None`, without any graph. Delta channels are not materialized in it. |
+| `get_interrupts(thread_id) -> list` | Native `Interrupt` objects pending at the latest checkpoint, without any graph. |
+| `get_pending_interrupts(thread_id) -> PendingInterrupts` | The same with `checkpoint_id` and the `run_id` of the run that ended on them (`None` if no run of this SDK version recorded it). |
+
+## Runs
+
+`Run`: `id`, `thread_id`, `state`, `kind` (`run`, `resume`, `replay`), `order`, `agent`, `binding`, `revision`, `groups`, `owner_id`, `predecessor_id`, `correlation_id`, `idempotency_key`, `start_checkpoint_id`, `end_checkpoint_id`, `created_at`, `started_at`, `finished_at`, `cancel_requested_at`, `error_type`, `error`, `reason`, `usage`, `last_event`, `first_event`, `events_dropped`, `transient_dropped`, `cleanup`, and `final`.
+
+| State | Meaning | Final |
+|---|---|---|
+| `queued` | accepted, waiting for its thread or capacity | no |
+| `held` | accepted, but the client that would run it closed or died; needs `release` or `cancel` | no |
+| `running` | executing in its owner's process | no |
+| `waiting_interrupt` | the attempt ended on a native interrupt; the thread waits for `resume` | yes |
+| `succeeded` | the graph finished | yes |
+| `failed` | the graph, its setup or its dispatch raised; `error_type`, `error`, `reason` | yes |
+| `cancelled` | stopped on request before it finished, or cancelled while queued; `reason` | yes |
+| `lost` | its owner's process ended without recording an outcome; side effects are unknown | yes |
+
+A refused admission (`ThreadBusy`, `CapacityExceeded`, `PendingInterrupt`, `ThreadArchived`, invalid input, …) raises and leaves no `Run`; there is no audit record of rejections.
+
+### Starting
+
+Common keywords: `config` (native `RunnableConfig`; `configurable.thread_id` may only equal the thread, `checkpoint_ns` and `checkpoint_map` are refused, a `checkpoint_id` must belong to the thread), `groups` (names counted against `Limits.groups`), `correlation_id` (stored, not interpreted), `replay` (required to run a named checkpoint with input `None` or a `Command`, which re-executes whatever was unfinished there, tools included), `setup(scope)` (see "Resources"). Other keywords go to the native call.
+
+| Method | Contract |
+|---|---|
+| `await invoke(thread_id, input, **kw)` | Native `ainvoke` result (`durability="sync"` by default). Raises the native error, or `RunStopped` if cancelled. Cancelling the awaiting task cancels the run. The result is not stored. |
+| `stream(thread_id, input, **kw)` | Async iterator of native V2 parts (defaults: `stream_mode=["messages", "updates", "custom"]`, `subgraphs=True`, `version="v2"`, `durability="sync"`). Admission happens at the first `anext`. **Closing it cancels the run.** After the last part it raises the native error or `RunStopped`. |
+| `await start(thread_id, input, *, idempotency_key=None, enqueue=False, **kw) -> Run` | The same streamed run without a consumer. Returns when admitted (`running`) or queued (`queued`). A repeated `idempotency_key` returns the run it first produced. With `enqueue=True`, a busy thread or full limit queues instead of raising; input, native options and config must then be serializable by the checkpointer's serializer / JSON (`TypeError` before acceptance otherwise), and `setup` is not allowed. `QueueFull` beyond `max_queued`. |
+| `attach(thread_id)` | Native parts of the run executing on the thread **in this client**, from now on. Closing it only detaches. Ends with the run, raising its error or `RunStopped`. Empty if nothing runs here. |
+| `await resume(thread_id, response, *, config=None, checkpoint_id=None, run_id=None, **kw)` | `Command(resume=response)` as a new linked run; returns the native result. `PendingInterrupt` if nothing is pending; `StaleDecision` if `checkpoint_id` / `run_id` are given and are not the checkpoint / run waiting. To stream a resume, pass `Command(resume=...)` to `stream` or `start`. |
+
+Guards for every entry point: a pending interrupt accepts only a resume (`PendingInterrupt`); input `None` needs a named checkpoint; an unfinished non-interrupt checkpoint is never continued by a `Command` or a repeated native `run_id` (`IncompleteCheckpoint`); new input is always a new run.
+
+### By run ID
+
+| Method | Contract |
+|---|---|
+| `await get(run_id) -> Run` | From any process. `RunNotFound`. |
+| `await list(*, thread_id=None, state=None, limit=100, before=None) -> list[Run]` | Newest admission first; `state` is one state or a tuple; `before` is the `order` of the last run of the previous page. |
+| `await wait(run_id, *, timeout=None) -> Run` | Returns the record when the attempt is over (`succeeded`, `failed`, `cancelled`, `lost`, `waiting_interrupt`) or `held`. Keeps waiting while `queued` or `running`. `TimeoutError` after `timeout`, without affecting the run. Never raises the run's error and never returns the native result. Works across processes by polling. |
+| `events(run_id, *, after_sequence=0, follow=True, transient=False)` | Async iterator of `Event` (`run_id`, `thread_id`, `sequence`, `kind`, `timestamp`, `namespace`, `payload`, `durable`). Replays durable events after the cursor and, with `follow`, continues until the attempt is over; a finished run replays and stops. Closing it detaches. A cursor older than retention first yields a non-durable `resync`. `transient=True` adds the live native parts of a run executing in this client as non-durable `native` events carrying the last durable sequence. |
+| `await cancel(run_id) -> Run` | Queued or held: `cancelled`, never executed. Running here: cancelled cooperatively, returned final. Running in another live client: the request is stored, the returned run is still `running`; `wait` for it. Owner gone: `lost`. Finished: unchanged. |
+| `await release(run_id) -> Run` | `held` → `queued` under this client, which must have the thread's agent registered (`AgentNotFound`). Other states: returned unchanged. |
+
+### By thread (0.2 entry points)
+
+`await stop(thread_id) -> bool` cancels the run executing on the thread in this client. `await busy(thread_id) -> bool`: whether any client or process holds the thread now (never takes a lock). `active() -> list[str]`: thread IDs running in this client.
+
+### Across processes
+
+Any client of the root can `get`, `list`, `wait`, follow `events`, request `cancel`, and `release` held runs. Live native parts (`attach`, `transient=True`) and `stop` exist only in the owning process. Another process sees a running thread as `ThreadBusy` on runs and exclusive operations, as `Thread.status == "busy"` and through `busy()`.
+
+## Resources
 
 ```python
-waiting = await c.threads.list(filter={"status": "interrupted"})
+async def acquire(scope: RunScope):
+    client = await scope.enter_async_context(open_tool_server())   # closed when the run ends
+    scope.callback(cleanup, arg)                                   # sync or async, LIFO
+    scope.on_cancel(os.killpg, pgid, signal.SIGTERM)               # when cancellation is requested
+await c.runs.start(thread.id, input, setup=acquire)
+# inside a node, tool or middleware of the running graph:
+current_run().scope.callback(...)        # also .run_id, .thread_id
 ```
 
-A stopped run ends `idle`. A run whose process died is reported as `error` when read, but its stored value stays `busy` until the next run, so a filter on `error` does not find it. A failed admission (`ThreadBusy`, `PendingInterrupt`, an invalid input) is not a run and leaves the status alone.
+Cleanups run exactly once, last-in first-out, after the run stopped for any reason and when `setup` itself fails. Failures are isolated and reported in `Run.cleanup` (`{"errors": [...], "uncertain": bool}`) and in the terminal event; `uncertain` means `cleanup_timeout` expired. The scope owns only what was registered with it.
 
-## A thread whose agent cannot be built
+## Interrupts
 
 ```python
-c.agents.register("reader", create_deep_agent(model=any_model, checkpointer=c.checkpointer, store=c.store))
-try:
-    state = await c.threads.get_state(thread.id)
-except Exception:                                       # agent removed, model unconfigured, tool server down
-    state = await c.threads.get_state(thread.id, agent="reader")
-interrupts = await c.threads.get_interrupts(thread.id)  # never needs a graph
+waiting = await c.threads.get_pending_interrupts(thread.id)
+response = {i.id: {"decisions": [{"type": "approve"} for _ in i.value["action_requests"]]} for i in waiting.interrupts}
+await c.runs.resume(thread.id, response, checkpoint_id=waiting.checkpoint_id, run_id=waiting.run_id)
 ```
 
-The reader only has to share the state schema; it is never run. Use `get_interrupts` for what the thread waits on: a snapshot read through another graph describes that graph's tasks.
+The payload shown is the native tool-approval one (`approve`, `reject`, or `{"type": "edit", "edited_action": {"name": ..., "args": {...}}}`); for custom interrupts use their own native payload. The SDK does not interpret responses.
 
-## HITL
+## Time travel on one thread, and forks
 
 ```python
-from langgraph.types import Command
-state = await c.threads.get_state(thread.id)
-# Inspect actual state.interrupts / task interrupts and render native action requests.
-# For native HITL, response is keyed by interrupt ID:
-response = {i.id: {"decisions": [{"type": "approve"} for _ in i.value["action_requests"]]} for i in state.interrupts}
-await c.runs.resume(thread.id, response)
-# Or: async for part in c.runs.stream(thread.id, Command(resume=response)): ...
+history = await c.threads.get_history(thread.id)
+await c.runs.invoke(thread.id, {"messages": [...]}, config=snapshot.config)             # edit: new input from an earlier checkpoint
+async for part in c.runs.stream(thread.id, None, config=before_answer.config, replay=True): ...   # regenerate
+branch = await c.threads.fork(thread.id, checkpoint_id=snapshot.config["configurable"]["checkpoint_id"])
 ```
 
-This is an example for the native HITL decision shape, not a generic automatic approval policy. Real clients must solicit the user's decisions and preserve identity. For custom interrupts use the original native payload/schema. Do not assume every interrupt is an HITL tool approval.
+The first two are native time travel: the result becomes the same thread's latest state and earlier branches stay in its history. `fork` creates another thread and leaves the source alone.
 
-## Detached runs
+## Maintenance
 
-```python
-await c.runs.start(thread.id, {"messages": [{"role": "user", "content": "Hello"}]})
-# A view opens (or reopens): render what is committed, then follow the live run.
-state = await c.threads.get_state(thread.id)
-async with aclosing(c.runs.attach(thread.id)) as parts:
-    async for part in parts: ...
-# Leaving the block detaches; the run continues until it finishes, is stopped, or the client closes.
-```
+| | |
+|---|---|
+| `await c.maintenance.inspect(thread_id=None) -> dict` | `diagnostics()` plus native checkpoint and write counts and bytes (of one thread if given). |
+| `await prune_runs(*, older_than=None, keep_per_thread=None, dry_run=True)` | Deletes finished run records and their events by age (`timedelta` or seconds since `finished_at`) and/or count. Protected: queued, held, running, each thread's latest run, predecessors of kept runs. Returns counts and IDs. |
+| `await prune_events(*, older_than=None, keep_per_run=None, dry_run=True)` | Deletes old events of finished runs; the terminal event always stays. |
+| `await prune_checkpoints(...)` | Raises `Unsupported`; see architecture. |
+| `await backup(target_dir) -> dict` | SQLite-backup copies of the three files; each consistent, not one atomic snapshot. |
 
-A late observer misses tokens emitted before it attached; the finished message still arrives in an `updates` part and in `get_state`. A detached run that fails raises in every attached observer; with none attached, the failure is visible as an unfinished checkpoint (`state.next`).
+## Close
 
-## Edit, regenerate, branch
+`close()` (also on leaving `Adapter.open`): running runs of this client are cancelled and recorded `cancelled` with reason `client_closed`, their resources finalized; its queued runs become `held`; observers end (`RunStopped` for native iterators; event followers receive what was committed, later calls raise `Closed`). It waits for admissions and reads in progress and cannot be called from inside a run.
 
-```python
-history = await c.threads.get_history(thread.id)          # native snapshots, newest first
-# Edit a message: fork from the end of the turn before it, with the new text.
-await c.runs.invoke(thread.id, {"messages": [{"role": "user", "content": "edited"}]}, config=snapshot.config)
-# Regenerate an answer: re-execute from the snapshot where the model was about to answer.
-async for part in c.runs.stream(thread.id, None, config=before_answer.config): ...
-```
+## Errors
 
-This is native LangGraph time travel. The fork becomes the thread's latest state and earlier branches stay in history. `None` input is accepted only together with a named `checkpoint_id`, and re-executes whatever was unfinished at that checkpoint, tools included.
+`AdapterError` › `Closed`, `ThreadNotFound`, `ThreadBusy`, `ThreadArchived`, `AgentNotFound`, `PendingInterrupt` › `StaleDecision`, `IncompleteCheckpoint`, `CheckpointNotFound`, `RunStopped`, `RunNotFound`, `CapacityExceeded`, `QueueFull`, `UnsafeFork`, `Unsupported`, `LimitsConflict`, `SchemaMismatch`. `ValueError` / `TypeError` for invalid arguments.
 
-## Explicit limitations
+## Caller obligations
 
-`runs.active()` and attached observers are in-process views; another process sharing the directory sees a running thread through `runs.busy`, `Thread.status`, `ThreadBusy` on a run or deletion, and committed state. A failed or stopped run may leave an incomplete checkpoint; the next user message continues from it without replay. No implicit continuation, no automatic retries, no guarantee that external effects are rolled back. Direct use of graph/checkpointer/Store is an advanced escape hatch, not protected by SDK guards. Use a trusted, private data directory on a local filesystem; the locks are not a security boundary and are unreliable on network filesystems. Do not run an independently mutating native graph against it.
+- Compile every graph with `c.checkpointer` and `c.store`, and keep graphs registered under a name compatible with the checkpoints already written under it.
+- Do not run a graph on this root's saver outside the SDK while the SDK uses the thread; nothing protects that.
+- Keep secrets out of thread metadata, `correlation_id`, `revision` and interrupt values: they are stored in clear. Native checkpoints contain user and tool content by nature; protect the directory.
+- All processes sharing a root run the same SDK version, on a local filesystem.
