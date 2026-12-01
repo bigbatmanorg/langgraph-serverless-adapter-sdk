@@ -18,6 +18,9 @@ class RunNotFound(AdapterError): pass
 class CapacityExceeded(AdapterError):
     """A concurrency limit is reached and the run was not asked to queue."""
 class QueueFull(AdapterError): pass
+class HoldRun(AdapterError):
+    """Raise from an admission hook to leave a queued run `held` (with this text as its reason) instead of
+    failing it. For a run that was not queued it is an ordinary refusal: the caller gets it and no run exists."""
 class UnsafeFork(AdapterError):
     """The selected checkpoint is not a completed one; forking it could repeat or resume side effects."""
 class Unsupported(AdapterError):

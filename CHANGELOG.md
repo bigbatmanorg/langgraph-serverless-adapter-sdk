@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.4.0 — 2026-12-01
+
+The admission hook. No storage change; data roots are compatible with 0.3.x.
+
+### Added
+- **`admit=` on `agents.register` and `agents.register_factory`**: a caller hook `admit(admission, scope)` called once for every execution attempt — immediate admission and a queued run at dispatch alike — after validation, under the thread's claim, before anything is recorded as started or executed. It receives the run's identity (`Admission`: run ID, thread, kind, `queued`, correlation and idempotency keys, groups, revision, binding, start checkpoint) and the run's own `RunScope`. Raising refuses the attempt: nothing executes, nothing is committed to the thread, and what the hook put on the scope is released exactly once. Raising `HoldRun(reason)` keeps a queued run `held`.
+- `Admission`, `HoldRun`.
+
+### Changed
+- A queued run stays `queued` while it is being prepared for dispatch and becomes `running` only once it passed validation and the hook. Consequently a run refused at dispatch has no `started_at`, and its thread's `status` and `last_run_id` are no longer changed by it (0.3: the thread was marked `error`).
+- A queued run cancelled while it is being prepared is `cancelled` and never starts.
+- A queued run whose dispatch is interrupted by the client closing becomes `held` (0.3: `failed`).
+
 ## 0.3.1 — 2026-12-01
 
 Windows. The deterministic gate now passes on Windows Server 2022 (Python 3.13); three defects found there are fixed.

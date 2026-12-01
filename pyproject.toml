@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "langgraph-serverless-adapter-sdk"
-version = "0.3.1"
+version = "0.4.0"
 description = "Embedded, in-process runtime for native LangGraph graphs: threads, persistent runs, a queue, durable run events and exact forks, without an Agent Server"
 readme = "README.md"
 license = "MIT"

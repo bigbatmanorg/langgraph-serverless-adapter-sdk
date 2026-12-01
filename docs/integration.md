@@ -5,7 +5,7 @@ This is how a product such as Ada (a local coding assistant with its own configu
 ## Pin it
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk[deepagents,openai] @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.1"
+uv add "langgraph-serverless-adapter-sdk[deepagents,openai] @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.4.0"
 ```
 
 Pin the tag (or its commit). The SDK's own dependency ranges are narrow on purpose; let the application's lock file decide the exact upstream versions inside them.
@@ -13,7 +13,7 @@ Pin the tag (or its commit). The SDK's own dependency ranges are narrow on purpo
 ## Minimal integration
 
 ```python
-from langgraph_serverless_adapter import Adapter, Limits, StaleDecision, current_run
+from langgraph_serverless_adapter import Adapter, HoldRun, Limits, StaleDecision, current_run
 
 async def serve(data_dir, products):                      # `products` is the application's own configuration layer
     limits = Limits(max_concurrent=4, groups={alias: cap for alias, cap in products.model_caps().items()})
@@ -24,7 +24,12 @@ async def serve(data_dir, products):                      # `products` is the ap
             model = products.model(definition.model_alias)                      # credentials stay in the application
             return definition.compile(model=model, workspace=thread.metadata["workspace_id"],
                                       checkpointer=runtime.checkpointer, store=runtime.store)
-        runtime.agents.register_factory("ada", build, revision=products.config_revision())
+        async def admit(admission, scope):                 # every attempt, immediate or queued, before it starts
+            policy = products.policy_for(admission.thread.metadata["workspace_id"])    # re-read now, not at enqueue time
+            if policy.revoked: raise PermissionError("workspace access was revoked")
+            if policy.pending: raise HoldRun("waiting for workspace approval")           # a queued run stays held
+            await scope.enter_async_context(products.workspace_lease(admission.thread.metadata["workspace_id"], admission.run_id))
+        runtime.agents.register_factory("ada", build, revision=products.config_revision(), admit=admit)
 
         thread = await runtime.threads.create("ada", title="Fix the failing test",
                                               metadata={"workspace_id": "ws_42", "agent_profile": "coder", "task_id": "task_7"})
@@ -51,6 +56,7 @@ async def serve(data_dir, products):                      # `products` is the ap
 | Workspace, repository, branch | Opaque IDs in `Thread.metadata` (and, if useful, `fork_metadata`). The factory resolves them to a tool backend. The SDK never touches the filesystem outside its data directory. |
 | Task or goal a run belongs to | `correlation_id` on the run; `idempotency_key` so a retried request cannot start the work twice. Query with `runs.list` and `runs.get`. |
 | Permissions and approvals | Native `interrupt_on` / custom interrupts in the graph, decided by the application. `get_pending_interrupts` gives the native payloads plus the identity to pass back to `resume`. |
+| Revalidating policy and acquiring leases at dispatch | The registration's `admit(admission, scope)` hook: called under the thread's claim for every attempt, including a queued run at the moment it is dispatched, with the run's identity, the `Thread` and the run's scope. Raise to refuse (queued: `failed`, reason `dispatch`), raise `HoldRun` to keep a queued run `held`; what was put on the scope is released exactly once either way. |
 | Model endpoint limits | A `Limits.groups` entry per endpoint alias and `groups=[alias]` on each run; a global `max_concurrent`. The SDK attaches no meaning to group names. |
 | "Run this next", background work | `runs.start(..., enqueue=True)`. Ordering beyond FIFO per thread and oldest-first across threads (priorities, schedules, recurring work) belongs to the application's scheduler, which decides *when* to call `start`. |
 | Branching a conversation | `threads.fork` for the conversation state; the application clones or branches the workspace itself and stores the new workspace ID in the fork's metadata. |

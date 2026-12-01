@@ -332,21 +332,29 @@ class RuntimeStore:
         c.execute("UPDATE threads SET status='busy', error='', last_run_id=?, activity_at=?, updated_at=? WHERE id=?",
                   (run_id, stamp, stamp, thread_id))
 
-    def start_queued(self, run_id, columns: dict, *, events=()):
-        """A dispatched run passed its guard: record what it starts from."""
+    def start_queued(self, run_id, thread_id, columns: dict, *, events=()) -> bool:
+        """A dispatched run passed its guard and its admission hook: it becomes `running` now. False if it
+        is no longer queued (cancelled while it was being prepared)."""
         with self.tx() as c:
-            c.execute(f"UPDATE runs SET {', '.join(k + '=?' for k in columns)} WHERE id=?", (*columns.values(), run_id))
+            stamp = now()
+            columns = {"state": "running", "started_at": stamp, **columns}
+            if c.execute(f"UPDATE runs SET {', '.join(k + '=?' for k in columns)} WHERE id=? AND state='queued'",
+                         (*columns.values(), run_id)).rowcount != 1:
+                return False
+            self._mark_running(c, run_id, thread_id, stamp)
             run = self.run(run_id)
             self._event(c, run_id, "run.started", {"kind": run.kind, "agent": run.agent, "start_checkpoint_id": run.start_checkpoint_id})
             for kind, payload in events:
                 self._event(c, run_id, kind, payload)
+            return True
 
-    def finish_run(self, run_id, thread_id, owner, state, *, columns=None, gap=None, payload=None) -> bool:
-        """Final state, thread readiness, the terminal event and the release of the claim: one transaction."""
+    def finish_run(self, run_id, thread_id, owner, state, *, columns=None, gap=None, payload=None, expected="running") -> bool:
+        """Final state, thread readiness, the terminal event and the release of the claim: one transaction.
+        `expected="queued"` ends a run that was refused at dispatch and never started."""
         with self.tx() as c:
             columns = {"state": state, "finished_at": now(), "payload": None, "payload_type": None, **(columns or {})}
-            done = c.execute(f"UPDATE runs SET {', '.join(k + '=?' for k in columns)} WHERE id=? AND state='running'",
-                             (*columns.values(), run_id)).rowcount == 1
+            done = c.execute(f"UPDATE runs SET {', '.join(k + '=?' for k in columns)} WHERE id=? AND state=?",
+                             (*columns.values(), run_id, expected)).rowcount == 1
             if done:
                 if gap:
                     self._event(c, run_id, "gap", gap)
@@ -395,10 +403,9 @@ class RuntimeStore:
                     for g in groups:
                         group_used[g] = group_used.get(g, 0) + 1
                     continue
-                stamp = now()
+                # The thread and its capacity are taken; the run itself stays `queued` until it passed its
+                # guard and admission hook, so one that is refused or held never looks started.
                 self._claim(c, row["thread_id"], owner, "run", groups, row["id"])
-                c.execute("UPDATE runs SET state='running', started_at=? WHERE id=?", (stamp, row["id"]))
-                self._mark_running(c, row["id"], row["thread_id"], stamp)
                 claimed.append(row)
         blockers.discard(owner)
         return claimed, blockers
@@ -450,6 +457,13 @@ class RuntimeStore:
             c.execute("DELETE FROM claim_groups WHERE thread_id IN (SELECT thread_id FROM claims WHERE owner_id=?)", (owner,))
             c.execute("DELETE FROM claims WHERE owner_id=?", (owner,))
             return lost
+
+    def hold_dispatched(self, run_id, thread_id, owner, reason) -> None:
+        """An admission hook asked to keep a claimed queued run for later: held, claim released."""
+        with self.tx() as c:
+            if c.execute("UPDATE runs SET state='held', reason=? WHERE id=? AND state='queued'", (reason, run_id)).rowcount:
+                self._event(c, run_id, "run.held", {"reason": reason})
+            self._unclaim(c, thread_id, owner)
 
     def hold_queued(self, owner, reason) -> int:
         with self.tx() as c:

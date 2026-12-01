@@ -11,12 +11,12 @@ from types import SimpleNamespace
 from typing import Any, Callable
 from uuid import uuid4
 from .db import Blocked, dumps
-from .errors import (CapacityExceeded, CheckpointNotFound, Closed, IncompleteCheckpoint, PendingInterrupt,
+from .errors import (CapacityExceeded, CheckpointNotFound, Closed, HoldRun, IncompleteCheckpoint, PendingInterrupt,
                      RunStopped, StaleDecision, ThreadBusy)
 from .hub import Hub, _EMPTY
 from .scope import RunContext, RunScope, _current
 from .threads import checkpoint_id_of, config_for, interrupts_of
-from .types import ACTIVE_STATES, Event, Run
+from .types import ACTIVE_STATES, Admission, Event, Run
 
 log = logging.getLogger("langgraph_serverless_adapter")
 _USAGE = ("input_tokens", "output_tokens", "total_tokens")
@@ -51,6 +51,13 @@ def _groups(groups) -> tuple[str, ...]:
     return groups
 
 
+def with_suppressed(action) -> None:
+    try:
+        action()
+    except Exception:
+        log.exception("A queued run could not be put on hold; it stays claimed until this client closes")
+
+
 def _json_or_none(value, limit):
     try:
         text = json.dumps(value, allow_nan=False)
@@ -61,9 +68,9 @@ def _json_or_none(value, limit):
 
 class _Active:
     """In-memory side of a run executing in this client."""
-    def __init__(self, run_id, thread_id, hub):
+    def __init__(self, run_id, thread_id, hub, scope):
         self.run_id, self.thread_id, self.hub = run_id, thread_id, hub
-        self.scope = RunScope()
+        self.scope = scope
         self.task: asyncio.Task | None = None
         self.supervisor: asyncio.Task | None = None
         self.done: asyncio.Future = asyncio.get_running_loop().create_future()
@@ -122,24 +129,24 @@ class Runs:
                     raise (CapacityExceeded(f"Concurrency limit reached ({got.reason}); pass enqueue=True to runs.start to queue instead")
                            if got.reason == "capacity" or got.reason.startswith("group:") else ThreadBusy(thread_id))
                 return self._enqueue(thread_id, input, cfg, kwargs, groups, correlation_id, idempotency_key, replay)
-            run_id = str(uuid4())
+            run_id, scope = str(uuid4()), RunScope()
             try:
                 info, events = await self._prepare(thread_id, input, cfg, expect)
                 if c._closing:
                     raise Closed("Adapter is closed or closing")
                 graph = info.pop("graph_")
+                await self._gate(info, scope, run_id, False, correlation_id, idempotency_key, groups)
                 self._db.begin_run({"id": run_id, "thread_id": thread_id, "owner_id": c._owner, "groups": groups,
                                     "correlation_id": correlation_id, "idempotency_key": idempotency_key, **info}, events=events)
-            except sqlite3.IntegrityError:
+            except BaseException as e:
+                # Refused: no run exists. Whatever the admission hook acquired is released, once.
                 self._db.release(thread_id, c._owner)
-                existing = self._db.run_by_key(idempotency_key) if idempotency_key is not None else None
+                await asyncio.shield(scope._close(c._cleanup_timeout))
+                existing = self._db.run_by_key(idempotency_key) if isinstance(e, sqlite3.IntegrityError) and idempotency_key is not None else None
                 if existing is None:
                     raise
                 return existing
-            except BaseException:
-                self._db.release(thread_id, c._owner)
-                raise
-            return self._launch(run_id, thread_id, graph, input, cfg, kwargs, streamed, setup)
+            return self._launch(run_id, thread_id, graph, input, cfg, kwargs, streamed, setup, scope)
         finally:
             c._admissions -= 1
             c._refresh_idle()
@@ -149,11 +156,11 @@ class Runs:
         sees cannot change before execution starts."""
         c = self._client
         thread = self._db.thread(thread_id)
-        graph, binding, revision = await c.agents._bind(thread)
+        graph, binding, revision, admit = await c.agents._bind(thread)
         command, resuming = _is_command(input)
         explicit = cfg["configurable"].get("checkpoint_id")
         info = {"agent": thread.agent, "binding": binding, "revision": None if revision is None else dumps(revision),
-                "kind": "run", "graph_": graph}
+                "kind": "run", "graph_": graph, "gate_": (admit, thread, revision)}
         events = []
         if explicit:
             # Caller-directed native time travel; the checkpoint must be one of this thread's.
@@ -186,10 +193,26 @@ class Runs:
                                                   "interrupt_ids": [str(getattr(i, "id", "")) for i in pending]}))
         return info, events
 
+    async def _gate(self, info, scope, run_id, queued, correlation_id, idempotency_key, groups) -> None:
+        """Call the registration's admission hook, if any: the attempt is validated and its thread claimed,
+        nothing is recorded as started and nothing has executed. Shared by immediate admission and dispatch."""
+        admit, thread, revision = info.pop("gate_")
+        if admit is None:
+            return
+        admission = Admission(run_id, thread, info["kind"], queued, correlation_id, idempotency_key, tuple(groups), revision,
+                              info["binding"], info.get("start_checkpoint_id"))
+        token = _current.set(RunContext(run_id, thread.id, scope))
+        try:
+            result = admit(admission, scope)
+            if isawaitable(result):
+                await result
+        finally:
+            _current.reset(token)
+
     # -- execution ------------------------------------------------------------------------------------------
-    def _launch(self, run_id, thread_id, graph, input, cfg, kwargs, streamed, setup) -> _Active:
+    def _launch(self, run_id, thread_id, graph, input, cfg, kwargs, streamed, setup, scope) -> _Active:
         c = self._client
-        active = _Active(run_id, thread_id, Hub(*c._observer_buffer))
+        active = _Active(run_id, thread_id, Hub(*c._observer_buffer), scope)
         # The application run ID travels as plain metadata. It is never the native run_id, which upstream
         # also uses to decide whether to re-enter an unfinished run.
         cfg = {**cfg, "metadata": {**(cfg.get("metadata") or {}), "lsa_run_id": run_id}}
@@ -284,8 +307,8 @@ class Runs:
         catalogue and, should this process end first, becomes `lost`. It is never guessed."""
         try:
             self._client._inject("run.finish")
-            if not self._db.finish_run(active.run_id, active.thread_id, self._client._owner, active.state,
-                                       columns=columns, gap=gap, payload=payload):
+            if not self._db.finish_run(active.run_id, active.thread_id, self._client._owner, active.state, columns=columns,
+                                       gap=gap, payload=payload, expected=getattr(active, "expected", "running")):
                 log.error("Run %s was no longer running in the catalogue when its outcome (%s) was recorded", active.run_id, active.state)
             return True
         except Exception:
@@ -526,8 +549,10 @@ class Runs:
         c._has_queued = bool(self._db.one("SELECT 1 FROM runs WHERE owner_id=? AND state='queued' LIMIT 1", c._owner))
 
     async def _start_claimed(self, row) -> None:
+        """A queued run whose thread and capacity were just claimed. It is still `queued`: it becomes
+        `running` only after the same validation and admission hook an immediate run passes."""
         c = self._client
-        run_id, thread_id = row["id"], row["thread_id"]
+        run_id, thread_id, scope = row["id"], row["thread_id"], RunScope()
         try:
             stored = c.checkpointer.serde.loads_typed((row["payload_type"], row["payload"]))
             options = json.loads(row["options"])
@@ -536,17 +561,29 @@ class Runs:
             if c._closing:
                 raise Closed("Adapter is closed or closing")
             graph = info.pop("graph_")
-            self._db.start_queued(run_id, {**info, "payload": None, "payload_type": None}, events=events)
+            await self._gate(info, scope, run_id, True, row["correlation_id"], row["idempotency_key"], json.loads(row["groups"]))
+            started = self._db.start_queued(run_id, thread_id, {**info, "payload": None, "payload_type": None}, events=events)
         except BaseException as e:
-            # Accepted earlier, refused now: a failed run, never a silent drop.
-            refused = SimpleNamespace(run_id=run_id, thread_id=thread_id, state="failed")
-            self._record(refused, {"error_type": type(e).__name__, "error": c._describe(e), "reason": "dispatch"},
-                         {"error_type": type(e).__name__, "reason": "dispatch"}, None)
+            await asyncio.shield(scope._close(c._cleanup_timeout))
+            if isinstance(e, (HoldRun, Closed)):
+                # Kept for later by the caller's hook, or the client is going away: accepted work stays accepted.
+                reason = (str(e) or "held") if isinstance(e, HoldRun) else "client_closed"
+                with_suppressed(lambda: self._db.hold_dispatched(run_id, thread_id, c._owner, reason))
+            else:
+                # Accepted earlier, refused now: a failed run that never started, never a silent drop.
+                refused = SimpleNamespace(run_id=run_id, thread_id=thread_id, state="failed", expected="queued")
+                self._record(refused, {"error_type": type(e).__name__, "error": c._describe(e), "reason": "dispatch"},
+                             {"error_type": type(e).__name__, "reason": "dispatch"}, None)
             c._kick()
             if not isinstance(e, Exception):
                 raise
             return
-        self._launch(run_id, thread_id, graph, stored["input"], cfg, stored["kwargs"], True, None)
+        if not started:  # cancelled while it was being prepared
+            self._db.release(thread_id, c._owner)
+            await asyncio.shield(scope._close(c._cleanup_timeout))
+            c._kick()
+            return
+        self._launch(run_id, thread_id, graph, stored["input"], cfg, stored["kwargs"], True, None, scope)
 
     async def release(self, run_id: str) -> Run:
         """Put a `held` run back in the queue under this client, which must be able to build its agent. A

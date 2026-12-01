@@ -49,6 +49,17 @@ async def main(expected_version):
             assert (await c.threads.get_state(fork.id)).values == (await c.threads.get_state(t.id)).values
             assert [a.thread_id for a in await c.threads.get_ancestry(fork.id)] == [t.id]
             assert len((await c.threads.history_page(t.id, limit=2)).items) == 2
+            def admit(admission, scope):
+                if admission.thread.metadata.get("blocked"):
+                    raise PermissionError("blocked")
+            c.agents.register("gated", build(c), admit=admit)
+            gated = await c.threads.create("gated", metadata={"blocked": True})
+            try:
+                await c.runs.invoke(gated.id, {"text": "no"})
+                raise AssertionError("the admission hook did not refuse")
+            except PermissionError:
+                assert await c.threads.get_checkpoint(gated.id) is None and await c.runs.list(thread_id=gated.id) == []
+            await c.threads.delete(gated.id)
             await c.threads.archive(fork.id)
             assert [x.id for x in await c.threads.list(archived=True)] == [fork.id] and c.diagnostics()["sdk_version"] == expected_version
         async with sdk.Adapter.open(root) as c:

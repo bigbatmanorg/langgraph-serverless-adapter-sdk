@@ -29,8 +29,8 @@ Errors at open: `SchemaMismatch` (newer schema, an older SDK using the root), `L
 
 | | |
 |---|---|
-| `c.agents.register(name, graph, *, revision=None)` | A compiled graph using this client's saver and Store (`ValueError` otherwise). `revision` is any JSON value recorded with each run. |
-| `c.agents.register_factory(name, factory, *, revision=None)` | `factory(thread) -> graph`, sync or async, called at each admission and read; must return compatible graphs. Nothing is persisted. |
+| `c.agents.register(name, graph, *, revision=None, admit=None)` | A compiled graph using this client's saver and Store (`ValueError` otherwise). `revision` is any JSON value recorded with each run. `admit`: see "Admission hook". |
+| `c.agents.register_factory(name, factory, *, revision=None, admit=None)` | `factory(thread) -> graph`, sync or async, called at each admission and read; must return compatible graphs. Nothing is persisted. |
 | `c.agents.unregister(name)`, `get(name)`, `list()` | Runs already started keep their graph. `AgentNotFound` for unknown names. |
 
 ## Threads
@@ -67,7 +67,7 @@ Errors at open: `SchemaMismatch` (newer schema, an older SDK using the root), `L
 | `running` | executing in its owner's process | no |
 | `waiting_interrupt` | the attempt ended on a native interrupt; the thread waits for `resume` | yes |
 | `succeeded` | the graph finished | yes |
-| `failed` | the graph, its setup or its dispatch raised; `error_type`, `error`, `reason` | yes |
+| `failed` | the graph or its setup raised, or the run was refused at dispatch (`reason="dispatch"`, never started); `error_type`, `error`, `reason` | yes |
 | `cancelled` | stopped on request before it finished, or cancelled while queued; `reason` | yes |
 | `lost` | its owner's process ended without recording an outcome; side effects are unknown | yes |
 
@@ -105,6 +105,30 @@ Guards for every entry point: a pending interrupt accepts only a resume (`Pendin
 ### Across processes
 
 Any client of the root can `get`, `list`, `wait`, follow `events`, request `cancel`, and `release` held runs. Live native parts (`attach`, `transient=True`) and `stop` exist only in the owning process. Another process sees a running thread as `ThreadBusy` on runs and exclusive operations, as `Thread.status == "busy"` and through `busy()`.
+
+## Admission hook
+
+```python
+async def admit(admission: Admission, scope: RunScope):
+    if not allowed(admission.thread.metadata["workspace"]):
+        raise PermissionError("revoked")              # refuse
+    if must_wait():
+        raise HoldRun("waiting for approval")         # queued run: keep it, held, with this reason
+    await scope.enter_async_context(lease(admission.run_id))   # released when the run ends, or now if refused
+c.agents.register("coder", graph, admit=admit)        # or register_factory(..., admit=admit)
+```
+
+Called once for every execution attempt of the agent — `invoke`, `stream`, `start`, `resume`, replay, and a queued run at the moment it is dispatched — and never for reads. At that point the attempt has passed validation against native state (agent built, interrupt and checkpoint guards), its thread is exclusively claimed and its capacity taken, and nothing is recorded as started: no `run.started` event, no checkpoint, no graph, model or tool call. `current_run()` works inside it.
+
+`Admission`: `run_id`, `thread` (and `thread_id`), `kind`, `queued`, `correlation_id`, `idempotency_key`, `groups`, `revision`, `binding`, `start_checkpoint_id`. The input is not passed. `scope` is the run's own `RunScope`.
+
+| The hook | Immediate admission (`queued=False`) | Queued run being dispatched (`queued=True`) |
+|---|---|---|
+| returns | the run starts | the run starts |
+| raises `HoldRun(reason)` | the caller gets `HoldRun`; no run exists | the run becomes `held` with that reason; `release` it later |
+| raises anything else | the caller gets that exception; no run exists | the run is `failed`, `reason="dispatch"`, `error_type` set, `started_at` empty |
+
+In every refusal the thread's claim is released, its readiness and `last_run_id` are unchanged, the input is not committed, and whatever the hook registered on the scope is finalized exactly once. A queued run cancelled while its hook is still deciding is `cancelled` and never starts. The hook runs on the event loop of the client that owns the attempt; keep it short, since the thread stays claimed while it runs. A hook is part of a registration: a client that releases a held run applies its own registration's hook.
 
 ## Resources
 
@@ -157,7 +181,7 @@ The first two are native time travel: the result becomes the same thread's lates
 
 ## Errors
 
-`AdapterError` › `Closed`, `ThreadNotFound`, `ThreadBusy`, `ThreadArchived`, `AgentNotFound`, `PendingInterrupt` › `StaleDecision`, `IncompleteCheckpoint`, `CheckpointNotFound`, `RunStopped`, `RunNotFound`, `CapacityExceeded`, `QueueFull`, `UnsafeFork`, `Unsupported`, `LimitsConflict`, `SchemaMismatch`. `ValueError` / `TypeError` for invalid arguments.
+`AdapterError` › `Closed`, `ThreadNotFound`, `ThreadBusy`, `ThreadArchived`, `AgentNotFound`, `PendingInterrupt` › `StaleDecision`, `IncompleteCheckpoint`, `CheckpointNotFound`, `RunStopped`, `RunNotFound`, `CapacityExceeded`, `QueueFull`, `HoldRun`, `UnsafeFork`, `Unsupported`, `LimitsConflict`, `SchemaMismatch`. `ValueError` / `TypeError` for invalid arguments.
 
 ## Caller obligations
 

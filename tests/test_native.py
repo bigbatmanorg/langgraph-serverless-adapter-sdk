@@ -446,3 +446,40 @@ async def test_namespace_and_concurrent_row_writes(tmp_path):
         assert await c.threads.list() == []  # the default catalog is another namespace
     with pytest.raises(ValueError):
         async with Adapter.open(tmp_path, namespace=()): pass
+
+async def test_admission_hook_refusal_commits_nothing(tmp_path):
+    # R07 on a real graph: an attempt refused by the admission hook, immediate or queued, reaches neither the
+    # model nor the thread's native history.
+    from langgraph_serverless_adapter import HoldRun, Limits
+    calls, allowed = [], {"ok": False}
+    def script(m):
+        calls.append(1); return AIMessage(content="answer: " + human_texts(m)[-1])
+    def admit(admission, scope):
+        if not allowed["ok"]: raise PermissionError("not permitted for " + admission.thread.metadata["workspace"])
+    async with Adapter.open(tmp_path, limits=Limits(max_concurrent=1), poll_interval=0.02) as c:
+        c.agents.register("agent", graph(c, script=script), admit=admit)
+        t = await c.threads.create("agent", metadata={"workspace": "w1"}); other = await c.threads.create("agent", metadata={"workspace": "w2"})
+        with pytest.raises(PermissionError, match="w1"): await c.runs.invoke(t.id, prompt("refused immediately"))
+        assert await c.threads.get_checkpoint(t.id) is None and not calls and await c.runs.list() == []
+        allowed["ok"] = True
+        assert text_of((await c.runs.invoke(t.id, prompt("first")))["messages"][-1]) == "answer: first"
+        before = await c.threads.get_state(t.id)
+        # accepted while permitted, revoked before dispatch
+        release, entered = asyncio.Event(), asyncio.Event()
+        @tool
+        async def hold(value: str) -> str:
+            """Wait."""
+            entered.set(); await release.wait(); return value
+        c.agents.register("holder", graph(c, script=lambda m: AIMessage(content="ok") if last_tools(m) else call("hold", value="x"), tools=[hold]))
+        busy = await c.threads.create("holder")
+        blocker = await c.runs.start(busy.id, prompt("go")); await asyncio.wait_for(entered.wait(), 30)
+        queued = await c.runs.start(t.id, prompt("refused at dispatch"), enqueue=True)
+        allowed["ok"] = False
+        release.set(); await c.runs.wait(blocker.id, timeout=30)
+        failed = await c.runs.wait(queued.id, timeout=30)
+        assert (failed.state, failed.reason, failed.error_type, failed.started_at) == ("failed", "dispatch", "PermissionError", None)
+        after = await c.threads.get_state(t.id)
+        assert after.values == before.values and after.config == before.config and len(calls) == 1, "the refused input was never committed"
+        assert (await c.threads.get(t.id)).status == "idle" and await c.threads.get_checkpoint(other.id) is None
+        allowed["ok"] = True
+        assert [text_of(m) for m in (await c.runs.invoke(t.id, prompt("second")))["messages"]] == ["first", "answer: first", "second", "answer: second"]

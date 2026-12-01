@@ -1,4 +1,4 @@
-# Verification — 0.3.1
+# Verification — 0.4.0
 
 ## How a release is verified
 
@@ -32,12 +32,12 @@ On the release candidate tree (Linux, full mode, 2026-12-01), every phase passed
 
 | Suite | Tests | Result |
 |---|---|---|
-| `glue` | 36 (+1 Windows-only, not applicable) | passed |
-| `native` | 32 | passed |
+| `glue` | 37 (+1 Windows-only, not applicable) | passed |
+| `native` | 33 | passed |
 | `failure_restart` | 13 | passed |
 | `stress` | 1 | passed |
 | `litellm_live` | 12 | passed |
-| total | 94 | no failure, error or xfail; the only skip is the one Windows-only test |
+| total | 96 | no failure, error or xfail; the only skip is the one Windows-only test |
 
 plus traceability, build and artifact checks, dependency audit ("No known vulnerabilities found"), wheel, sdist and extras installs, and all seven examples. That run was made before the commit, so by the rule above it was not a release pass; the gate was then repeated on the committed tree, and that record is the release asset.
 
@@ -51,7 +51,7 @@ The 0.3.0 tag was first run unchanged on Windows: 74 of 79 applicable determinis
 2. A dead client's liveness file stayed behind, because Windows cannot delete a file the deleting process still has open.
 3. Two portability bugs in the verification code itself (a Unix-only module in the stress test, a path-separator comparison in the gate).
 
-After the fixes, on Windows: the deterministic gate passed in full — 36 isolated (the POSIX process-group test is not applicable there; its Windows counterpart with a real child and grandchild ended by `taskkill /T` runs instead), 32 native, 13 across real process boundaries, 1 stress, traceability, wheel and sdist build and content checks, dependency audit, clean-environment wheel install and smoke without Deep Agents, the five model-free examples, sdist and extras installs. The process-boundary suites were then executed six more times in a row without a failure.
+After the fixes, on Windows: the deterministic gate passed in full — 37 isolated in 0.4.0 (the POSIX process-group test is not applicable there; its Windows counterpart with a real child and grandchild ended by `taskkill /T` runs instead), 33 native, 13 across real process boundaries, 1 stress, traceability, wheel and sdist build and content checks, dependency audit, clean-environment wheel install and smoke without Deep Agents, the five model-free examples, sdist and extras installs. The process-boundary suites were then executed six more times in a row without a failure.
 
 What Windows evidence does **not** cover: the live-gateway suite and the two gateway examples were executed on Linux only; one Windows version and one filesystem (NTFS, local disk); a data directory's `0700` mode is not applied on Windows, so directory privacy there is the parent folder's ACL.
 

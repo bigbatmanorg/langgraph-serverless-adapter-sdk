@@ -4,8 +4,8 @@ protocol across real processes is in test_recovery.py."""
 import asyncio
 import threading
 import pytest
-from langgraph_serverless_adapter import (Adapter, AgentNotFound, CapacityExceeded, Limits, LimitsConflict, QueueFull,
-                                          ThreadBusy)
+from langgraph_serverless_adapter import (Adapter, Admission, AgentNotFound, CapacityExceeded, HoldRun, Limits, LimitsConflict,
+                                          QueueFull, RunScope, ThreadBusy, current_run)
 from .test_glue import Graph, isolated_storage  # noqa: F401 (autouse fixture)
 from .test_runs import until
 
@@ -179,4 +179,99 @@ async def test_queue_survives_its_client_only_as_held(tmp_path):
         b.agents.unregister("test")
         g.open("r1"); failed = await b.runs.wait(doomed.id, timeout=5)
         assert (failed.state, failed.reason, failed.error_type) == ("failed", "dispatch", "AgentNotFound") and "never" not in g.order
-        assert not await b.runs.busy(t2.id) and (await b.threads.get(t2.id)).status == "error"
+        # it never started: no start time, and its thread's readiness is still that of the last run that did
+        assert failed.started_at is None and [e.kind async for e in b.runs.events(doomed.id)] == ["run.queued", "run.failed"]
+        assert not await b.runs.busy(t2.id) and (await b.threads.get(t2.id)).status == "idle"
+        assert (await b.threads.get(t2.id)).last_run_id == q1.id
+
+
+async def test_admission_hook_gates_immediate_and_queued_runs(tmp_path):
+    """R07: one caller hook, under the thread's claim, after validation and before anything starts, for an
+    immediate admission and for a queued run being dispatched. A refusal executes nothing and starts nothing."""
+    from contextlib import AsyncExitStack
+    async with AsyncExitStack() as stack:
+        a = await stack.enter_async_context(Adapter.open(tmp_path, poll_interval=0.02, limits=Limits(max_concurrent=1)))
+        g = Gated(a)
+        seen, log, policy = [], [], {"allow": True, "hold": False, "wait": None}
+        async def admit(admission: Admission, scope: RunScope):
+            assert await a.runs.busy(admission.thread_id), "called while the thread is claimed"
+            assert current_run().run_id == admission.run_id and current_run().scope is scope
+            assert admission.run_id not in [r.id for r in await a.runs.list(state="running")], "nothing has started yet"
+            seen.append(admission)
+            scope.callback(log.append, "released " + admission.run_id)  # e.g. a lease
+            if policy["wait"] is not None: await policy["wait"].wait()
+            if policy["hold"]: raise HoldRun("policy pending")
+            if not policy["allow"]: raise PermissionError("policy revoked")
+        a.agents.register("test", g, revision={"cfg": 7}, admit=admit)
+        with pytest.raises(TypeError): a.agents.register("bad", g, admit="not callable")
+        t1, t2, t3 = [await a.threads.create("test", metadata={"workspace": f"w{i}"}) for i in range(3)]
+        # reads never call it
+        await a.threads.get_state(t1.id); await a.threads.get_history(t1.id); await a.threads.fork(t1.id)
+        assert seen == []
+        # immediate, allowed: identity, the Thread, and a scope that is the run's own
+        run = await a.runs.start(t1.id, {"name": "r0"}, correlation_id="task-1", idempotency_key="k1", groups=["gpt"])
+        (first,) = seen
+        assert (first.run_id, first.thread.id, first.thread_id, first.thread.metadata, first.kind, first.queued) == (run.id, t1.id, t1.id, {"workspace": "w0"}, "run", False)
+        assert (first.correlation_id, first.idempotency_key, first.groups, first.revision, first.binding) == ("task-1", "k1", ("gpt",), {"cfg": 7}, "test#1:graph")
+        await until(lambda: g.order == ["r0"]); assert log == []
+        # immediate, refused: the caller gets the hook's error; no run, no execution, the lease released once
+        policy["allow"] = False
+        with pytest.raises(CapacityExceeded): await a.runs.start(t2.id, {"name": "nope"})  # capacity first: the hook is not reached
+        g.open("r0"); await a.runs.wait(run.id, timeout=5)
+        assert log == ["released " + run.id] and len(seen) == 1
+        with pytest.raises(PermissionError, match="policy revoked"): await a.runs.start(t2.id, {"name": "refused"})
+        with pytest.raises(PermissionError): await a.runs.invoke(t2.id, {"name": "refused"})
+        with pytest.raises(PermissionError):
+            async for _ in a.runs.stream(t2.id, {"name": "refused"}): pass
+        assert await a.runs.list(thread_id=t2.id) == [] and "refused" not in g.order and not await a.runs.busy(t2.id)
+        assert len(log) == 4 and len(set(log)) == 4 and len(seen) == 4, "one release per attempt"
+        # queued: the hook runs at dispatch, not at acceptance
+        policy["allow"] = True
+        blocker = await a.runs.start(t1.id, {"name": "r1"})
+        del seen[:]; del log[:]
+        policy["allow"] = False  # revoked while queued
+        refused = await a.runs.start(t2.id, {"name": "q-refused"}, enqueue=True, correlation_id="task-2", groups=["gpt"])
+        assert refused.state == "queued" and seen == []
+        g.open("r1"); done = await a.runs.wait(refused.id, timeout=5)
+        assert (done.state, done.reason, done.error_type, done.started_at) == ("failed", "dispatch", "PermissionError", None)
+        (at_dispatch,) = [s for s in seen if s.run_id == refused.id]
+        assert (at_dispatch.queued, at_dispatch.correlation_id, at_dispatch.groups, at_dispatch.kind) == (True, "task-2", ("gpt",), "run")
+        assert "q-refused" not in g.order and log.count("released " + refused.id) == 1
+        assert [e.kind async for e in a.runs.events(refused.id)] == ["run.queued", "run.failed"]
+        assert (await a.threads.get(t2.id)).status == "idle" and (await a.threads.get(t2.id)).last_run_id is None and not await a.runs.busy(t2.id)
+        await a.runs.wait(blocker.id, timeout=5)
+    # queued: a typed hold leaves the work accepted, with the reason, until someone releases it
+    async with AsyncExitStack() as stack:
+        a = await stack.enter_async_context(Adapter.open(tmp_path, poll_interval=0.02))
+        g = Gated(a); seen, log, policy = [], [], {"hold": True, "wait": None}
+        async def admit(admission, scope):
+            seen.append(admission); scope.callback(log.append, admission.run_id)
+            if policy["wait"] is not None: await policy["wait"].wait()
+            if policy["hold"]: raise HoldRun("policy pending")
+        a.agents.register("test", g, admit=admit)
+        with pytest.raises(HoldRun): await a.runs.start(t3.id, {"name": "x"})  # immediate: a hold is an ordinary refusal
+        assert await a.runs.list(thread_id=t3.id) == []
+        policy["hold"] = False
+        blocker = await a.runs.start(t1.id, {"name": "r3"})
+        policy["hold"] = True
+        waiting = await a.runs.start(t3.id, {"name": "q-held"}, enqueue=True)
+        g.open("r3"); held = await a.runs.wait(waiting.id, timeout=5)
+        assert (held.state, held.reason, held.started_at) == ("held", "policy pending", None) and not await a.runs.busy(t3.id)
+        assert "q-held" not in g.order and log.count(waiting.id) == 1
+        await asyncio.sleep(0.1); assert (await a.runs.get(waiting.id)).state == "held", "not retried by itself"
+        policy["hold"] = False
+        await a.runs.release(waiting.id); g.open("q-held")
+        assert (await a.runs.wait(waiting.id, timeout=5)).state == "succeeded" and log.count(waiting.id) == 2
+        assert [e.kind async for e in a.runs.events(waiting.id)] == ["run.queued", "run.held", "run.released", "run.started", "step", "run.succeeded"]
+        # cancelled while the hook is deciding: never starts, and what the hook acquired is released
+        await a.runs.wait(blocker.id, timeout=5)
+        blocker = await a.runs.start(t1.id, {"name": "r4"})
+        policy["wait"] = asyncio.Event()
+        pending = await a.runs.start(t3.id, {"name": "q-cancelled"}, enqueue=True)
+        g.open("r4"); await until(lambda: any(s.run_id == pending.id for s in seen))
+        assert (await a.runs.get(pending.id)).state == "queued", "still queued while the hook decides"
+        assert (await a.runs.cancel(pending.id)).state == "cancelled"
+        policy["wait"].set()
+        await until(lambda: log.count(pending.id) == 1 and a._db.claim_owner(t3.id) is None)
+        assert "q-cancelled" not in g.order and (await a.runs.get(pending.id)).started_at is None
+        assert [e.kind async for e in a.runs.events(pending.id)] == ["run.queued", "run.cancelled"]

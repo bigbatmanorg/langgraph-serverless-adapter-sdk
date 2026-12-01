@@ -12,12 +12,12 @@ A small async, in-process runtime for **native LangGraph graphs** (Deep Agents i
 
 It does not own agent behaviour. You build the graph with the upstream APIs; state, messages, reducers, checkpoints, interrupts, middleware, tools and stream parts stay native and unchanged. There is no HTTP server, daemon, broker, custom checkpoint format or agent definition format.
 
-**Status: 0.3.1.** `docs/verification.md` says what was actually run. Upgrading from 0.2: `docs/upgrading.md`.
+**Status: 0.4.0.** `docs/verification.md` says what was actually run. Upgrading from 0.2: `docs/upgrading.md`.
 
 ## Install
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.3.1"
+uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk@v0.4.0"
 ```
 
 The import name is `langgraph_serverless_adapter`. Runtime dependencies are `langgraph` and `langgraph-checkpoint-sqlite` only. Deep Agents and a model integration are yours to choose; the extras `deepagents` and `openai` add the versions the suites ran with.
@@ -71,7 +71,7 @@ Runnable examples, in `examples/`:
 - **Events**: `runs.events(run_id, after_sequence=...)` replays a run's durable events and follows it, from any process. Live token parts are a separate, explicitly lossy channel.
 - **Interrupts**: native `Command(resume=...)`, any native interrupt payload; a decision can name the checkpoint and run it was made for and is refused when stale.
 - **Forks and history**: `threads.fork` copies exactly the native history a completed checkpoint depends on, delta-backed channels included, without executing anything. `history_page` / `iter_history` read history in bounded pages.
-- **Resources**: a run-scoped scope for caller resources and cleanup hooks (`setup=`, `current_run()`).
+- **Admission hook and resources**: `agents.register(..., admit=hook)` is called for every attempt, immediate or queued, under the thread's claim and before anything starts, to re-check policy and acquire resources on the run's scope; a refusal executes and commits nothing. Plus `setup=` and `current_run()` for run-scoped cleanup.
 - **Inspection and retention**: `client.diagnostics()`, `client.maintenance.inspect() / prune_runs() / prune_events() / backup()`.
 - **Reads that do not need the agent**: `get_interrupts`, `get_pending_interrupts`, `get_checkpoint`, `checkpoints_page` use the checkpointer alone; `get_state(agent=...)` reads through any registered graph with a compatible state schema.
 

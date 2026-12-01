@@ -76,6 +76,25 @@ class Run:
 
 
 @dataclass(frozen=True, slots=True)
+class Admission:
+    """What an admission hook is told about the attempt it may still refuse."""
+    run_id: str
+    thread: Thread
+    kind: str  # "run", "resume" or "replay"
+    queued: bool  # True when a queued run is being dispatched, False for an immediate admission
+    correlation_id: str | None = None
+    idempotency_key: str | None = None
+    groups: tuple[str, ...] = ()
+    revision: Any = None  # the registration's caller revision
+    binding: str = ""
+    start_checkpoint_id: str | None = None
+
+    @property
+    def thread_id(self) -> str:
+        return self.thread.id
+
+
+@dataclass(frozen=True, slots=True)
 class Event:
     """A run event. Durable events have a per-run sequence starting at 1; `durable=False` marks what cannot
     be replayed (a live native part, or a resync notice) and carries the last durable sequence."""
