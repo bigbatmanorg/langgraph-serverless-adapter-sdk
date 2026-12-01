@@ -33,4 +33,3 @@ The authoritative record of a run is `.evidence/<timestamp>/summary.json` with t
 - The stored status of a thread whose process died stays `busy` until its next run; readers report it as `error`, but a Store filter on `error` does not match it.
 - `runs.busy` and the orphan check take a free thread lock for an instant; a run admitted in that instant by another process would be refused with `ThreadBusy`.
 - Local SQLite and OS file locks: not for network filesystems or cloud functions.
-- No licence has been selected (`LICENSE`).

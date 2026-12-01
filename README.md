@@ -11,7 +11,7 @@ It does not own agent behaviour. You build the graph with the upstream APIs; the
 ## Install
 
 ```bash
-uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/<owner>/langgraph-serverless-adapter-sdk"
+uv add "langgraph-serverless-adapter-sdk @ git+https://github.com/bigbatmanorg/langgraph-serverless-adapter-sdk"
 ```
 
 The import name is `langgraph_serverless_adapter`. Runtime dependencies are `langgraph`, `langgraph-checkpoint-sqlite` and `filelock`. Deep Agents and a model integration are yours to choose; the extras `deepagents` and `openai` add them.
